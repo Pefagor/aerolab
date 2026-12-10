@@ -1,4 +1,3 @@
-import { Pause, Play, RotateCcw, Sliders, StepForward } from "lucide-react";
 import type {
   ColormapId,
   RuntimeInfo,
@@ -9,9 +8,9 @@ import type {
 import { COLORMAP_LIST } from "../viewport2d/colormaps";
 
 const GRID_PRESETS: Array<{ label: string; width: number; height: number }> = [
-  { label: "256 × 128", width: 256, height: 128 },
-  { label: "384 × 192", width: 384, height: 192 },
-  { label: "512 × 256", width: 512, height: 256 },
+  { label: "256×128", width: 256, height: 128 },
+  { label: "384×192", width: 384, height: 192 },
+  { label: "512×256", width: 512, height: 256 },
 ];
 
 interface ControlPanelProps {
@@ -22,15 +21,36 @@ interface ControlPanelProps {
   colormapId: ColormapId;
   smoothRendering: boolean;
   showObstacle: boolean;
-  onTogglePause: () => void;
-  onStepOnce: () => void;
-  onReset: () => void;
   onSelectField: (fieldName: string) => void;
   onSelectColormap: (id: ColormapId) => void;
   onResize: (width: number, height: number) => void;
   onParamChange: (patch: Record<string, number | boolean | string>) => void;
   onToggleSmooth: (val: boolean) => void;
   onToggleObstacle: (val: boolean) => void;
+}
+
+function SectionHeading({
+  title,
+  note,
+}: {
+  title: string;
+  note?: string;
+}) {
+  return (
+    <div className="mb-2 flex items-baseline justify-between">
+      <h2
+        className="text-[11px] font-semibold uppercase tracking-wide"
+        style={{ color: "var(--text-secondary)" }}
+      >
+        {title}
+      </h2>
+      {note && (
+        <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+          {note}
+        </span>
+      )}
+    </div>
+  );
 }
 
 export function ControlPanel({
@@ -41,9 +61,6 @@ export function ControlPanel({
   colormapId,
   smoothRendering,
   showObstacle,
-  onTogglePause,
-  onStepOnce,
-  onReset,
   onSelectField,
   onSelectColormap,
   onResize,
@@ -56,65 +73,20 @@ export function ControlPanel({
   const activeHeight = solver?.height ?? 192;
 
   return (
-    <aside className="flex w-full shrink-0 flex-col gap-5 overflow-y-auto border-t border-slate-800/90 bg-slate-950/95 p-4 lg:w-84 lg:border-t-0 lg:border-l">
-      {/* Playback Controls */}
-      <section className="flex flex-col gap-2.5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Управление потоком
-          </h2>
-          <span className="font-mono text-[11px] text-slate-500">
-            Шаг #{telemetry?.step ?? 0}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={onTogglePause}
-            className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
-              sessionState.paused
-                ? "bg-sky-500 text-slate-950 hover:bg-sky-400"
-                : "bg-slate-800 text-slate-100 hover:bg-slate-700"
-            }`}
-          >
-            {sessionState.paused ? (
-              <>
-                <Play className="h-3.5 w-3.5" /> Старт
-              </>
-            ) : (
-              <>
-                <Pause className="h-3.5 w-3.5" /> Пауза
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={onStepOnce}
-            className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-700 hover:bg-slate-800"
-            title="Сделать один шаг симуляции"
-          >
-            <StepForward className="h-3.5 w-3.5" /> Шаг
-          </button>
-
-          <button
-            type="button"
-            onClick={onReset}
-            className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-700 hover:bg-slate-800"
-            title="Сбросить время и поле"
-          >
-            <RotateCcw className="h-3.5 w-3.5" /> Сброс
-          </button>
-        </div>
-      </section>
-
-      {/* Field Selector */}
-      <section className="flex flex-col gap-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          Отображаемое поле
-        </h2>
-        <div className="grid grid-cols-1 gap-1.5">
+    <aside
+      className="flex w-full shrink-0 flex-col overflow-y-auto border-t lg:w-72 lg:border-t-0 lg:border-l"
+      style={{
+        backgroundColor: "var(--bg-panel)",
+        borderColor: "var(--border)",
+      }}
+    >
+      {/* 1. Scalar Field */}
+      <section
+        className="border-b px-3.5 py-3"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        <SectionHeading title="Поле визуализации" />
+        <div className="flex flex-col gap-1">
           {(solver?.fields ?? []).map((field) => {
             const active = sessionState.active_field === field.name;
             return (
@@ -122,14 +94,21 @@ export function ControlPanel({
                 key={field.name}
                 type="button"
                 onClick={() => onSelectField(field.name)}
-                className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition ${
-                  active
-                    ? "border-sky-500/60 bg-sky-500/15 text-sky-100"
-                    : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700 hover:bg-slate-900"
-                }`}
+                className="flex items-center justify-between rounded-[3px] border px-2.5 py-1.5 text-left text-[12px] transition-colors"
+                style={{
+                  backgroundColor: active
+                    ? "var(--bg-control-active)"
+                    : "var(--bg-control)",
+                  borderColor: active ? "var(--accent)" : "var(--border)",
+                  color: "var(--text-primary)",
+                  fontWeight: active ? 600 : 400,
+                }}
               >
-                <span className="font-medium">{field.label}</span>
-                <span className="font-mono text-[11px] text-slate-400">
+                <span>{field.label}</span>
+                <span
+                  className="font-mono-tabular text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
                   {field.units}
                 </span>
               </button>
@@ -138,15 +117,13 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* Client-Side Colormap Selector */}
-      <section className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Цветовая палитра (Client LUT)
-          </h2>
-          <span className="text-[10px] text-slate-500">мгновенно на паузе</span>
-        </div>
-        <div className="grid grid-cols-1 gap-1.5">
+      {/* 2. Colormap */}
+      <section
+        className="border-b px-3.5 py-3"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        <SectionHeading title="Цветовая шкала" note="Client LUT" />
+        <div className="flex flex-col gap-1">
           {COLORMAP_LIST.map((cmap) => {
             const active = colormapId === cmap.id;
             return (
@@ -154,30 +131,41 @@ export function ControlPanel({
                 key={cmap.id}
                 type="button"
                 onClick={() => onSelectColormap(cmap.id)}
-                className={`flex items-center gap-3 rounded-lg border px-2.5 py-1.5 text-xs transition ${
-                  active
-                    ? "border-sky-500/60 bg-sky-500/10 text-slate-100"
-                    : "border-slate-800/80 bg-slate-900/40 text-slate-300 hover:border-slate-700"
-                }`}
+                className="flex items-center gap-2.5 rounded-[3px] border px-2 py-1 text-[12px] transition-colors"
+                style={{
+                  backgroundColor: active
+                    ? "var(--bg-control-active)"
+                    : "var(--bg-control)",
+                  borderColor: active ? "var(--accent)" : "var(--border)",
+                  color: "var(--text-primary)",
+                  fontWeight: active ? 600 : 400,
+                }}
               >
                 <span
-                  className="h-3 w-14 shrink-0 rounded-sm ring-1 ring-white/10"
-                  style={{ background: cmap.cssGradient }}
+                  className="h-2.5 w-14 shrink-0 rounded-[1px] border"
+                  style={{
+                    background: cmap.cssGradient,
+                    borderColor: "rgba(0,0,0,0.18)",
+                  }}
                 />
-                <span className="font-medium">{cmap.label}</span>
+                <span>{cmap.label}</span>
               </button>
             );
           })}
         </div>
       </section>
 
-      {/* Grid & Render Options */}
-      <section className="flex flex-col gap-2.5">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          Сетка GPU и рендер
-        </h2>
-        <div className="grid grid-cols-3 gap-1.5">
-          {GRID_PRESETS.map((preset) => {
+      {/* 3. Mesh & Display */}
+      <section
+        className="border-b px-3.5 py-3"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        <SectionHeading title="Расчётная сетка" />
+        <div
+          className="grid grid-cols-3 overflow-hidden rounded-[3px] border"
+          style={{ borderColor: "var(--border)" }}
+        >
+          {GRID_PRESETS.map((preset, idx) => {
             const active =
               preset.width === activeWidth && preset.height === activeHeight;
             return (
@@ -185,11 +173,15 @@ export function ControlPanel({
                 key={preset.label}
                 type="button"
                 onClick={() => onResize(preset.width, preset.height)}
-                className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] transition ${
-                  active
-                    ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                    : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                }`}
+                className="font-mono-tabular py-1.5 text-[11px] transition-colors"
+                style={{
+                  backgroundColor: active
+                    ? "var(--accent)"
+                    : "var(--bg-control)",
+                  color: active ? "var(--accent-text)" : "var(--text-primary)",
+                  borderLeft: idx > 0 ? "1px solid var(--border)" : "none",
+                  fontWeight: active ? 600 : 400,
+                }}
               >
                 {preset.label}
               </button>
@@ -197,160 +189,208 @@ export function ControlPanel({
           })}
         </div>
 
-        <div className="flex items-center justify-between gap-2 pt-1 text-xs text-slate-300">
+        <div
+          className="mt-2.5 flex flex-col gap-1.5 text-[12px]"
+          style={{ color: "var(--text-primary)" }}
+        >
           <label className="flex cursor-pointer items-center gap-2">
             <input
               type="checkbox"
               checked={smoothRendering}
               onChange={(e) => onToggleSmooth(e.target.checked)}
-              className="rounded border-slate-700 bg-slate-900"
+              style={{ accentColor: "var(--accent)" }}
             />
-            <span>Сглаживание</span>
+            <span>Билинейная интерполяция</span>
           </label>
           <label className="flex cursor-pointer items-center gap-2">
             <input
               type="checkbox"
               checked={showObstacle}
               onChange={(e) => onToggleObstacle(e.target.checked)}
-              className="rounded border-slate-700 bg-slate-900"
+              style={{ accentColor: "var(--accent)" }}
             />
-            <span>Маска тела</span>
+            <span>Отображать маску тела</span>
           </label>
         </div>
       </section>
 
-      {/* Flow Parameters */}
-      <section className="flex flex-col gap-3">
-        <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-          <Sliders className="h-3.5 w-3.5" />
-          <h2>Параметры тестового потока</h2>
+      {/* 4. Flow Parameters */}
+      <section
+        className="border-b px-3.5 py-3"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        <SectionHeading title="Параметры потока" />
+        <div className="flex flex-col gap-2.5">
+          <label className="flex flex-col gap-0.5 text-[12px]">
+            <div className="flex items-baseline justify-between">
+              <span style={{ color: "var(--text-secondary)" }}>Скорость U∞</span>
+              <span
+                className="font-mono-tabular font-medium"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {Number(params.flow_speed).toFixed(1)} м/с
+              </span>
+            </div>
+            <input
+              type="range"
+              className="sci-slider"
+              min={2}
+              max={35}
+              step={0.5}
+              value={Number(params.flow_speed)}
+              onChange={(e) =>
+                onParamChange({ flow_speed: parseFloat(e.target.value) })
+              }
+            />
+          </label>
+
+          <label className="flex flex-col gap-0.5 text-[12px]">
+            <div className="flex items-baseline justify-between">
+              <span style={{ color: "var(--text-secondary)" }}>
+                Интенсивность вихрей
+              </span>
+              <span
+                className="font-mono-tabular font-medium"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {Number(params.vortex_strength).toFixed(2)}
+              </span>
+            </div>
+            <input
+              type="range"
+              className="sci-slider"
+              min={0}
+              max={2.2}
+              step={0.05}
+              value={Number(params.vortex_strength)}
+              onChange={(e) =>
+                onParamChange({ vortex_strength: parseFloat(e.target.value) })
+              }
+            />
+          </label>
+
+          <label className="flex flex-col gap-0.5 text-[12px]">
+            <div className="flex items-baseline justify-between">
+              <span style={{ color: "var(--text-secondary)" }}>
+                Частота схода вихрей
+              </span>
+              <span
+                className="font-mono-tabular font-medium"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {Number(params.shedding_freq).toFixed(2)} Гц
+              </span>
+            </div>
+            <input
+              type="range"
+              className="sci-slider"
+              min={0.4}
+              max={3.0}
+              step={0.05}
+              value={Number(params.shedding_freq)}
+              onChange={(e) =>
+                onParamChange({ shedding_freq: parseFloat(e.target.value) })
+              }
+            />
+          </label>
+
+          <label className="flex flex-col gap-0.5 text-[12px]">
+            <div className="flex items-baseline justify-between">
+              <span style={{ color: "var(--text-secondary)" }}>
+                Радиус цилиндра
+              </span>
+              <span
+                className="font-mono-tabular font-medium"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {(Number(params.radius_ratio) * 100).toFixed(1)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="sci-slider"
+              min={0.06}
+              max={0.22}
+              step={0.005}
+              value={Number(params.radius_ratio)}
+              onChange={(e) =>
+                onParamChange({ radius_ratio: parseFloat(e.target.value) })
+              }
+            />
+          </label>
+
+          <label className="flex flex-col gap-0.5 text-[12px]">
+            <div className="flex items-baseline justify-between">
+              <span style={{ color: "var(--text-secondary)" }}>
+                Частота кадров (лимит)
+              </span>
+              <span
+                className="font-mono-tabular font-medium"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {sessionState.target_fps} FPS
+              </span>
+            </div>
+            <input
+              type="range"
+              className="sci-slider"
+              min={15}
+              max={90}
+              step={5}
+              value={sessionState.target_fps}
+              onChange={(e) =>
+                onParamChange({ target_fps: parseInt(e.target.value, 10) })
+              }
+            />
+          </label>
         </div>
-
-        <label className="flex flex-col gap-1 text-xs">
-          <div className="flex justify-between text-slate-300">
-            <span>Скорость ветра U∞</span>
-            <span className="font-mono text-sky-300">
-              {Number(params.flow_speed).toFixed(1)} м/с
-            </span>
-          </div>
-          <input
-            type="range"
-            min={2}
-            max={35}
-            step={0.5}
-            value={Number(params.flow_speed)}
-            onChange={(e) =>
-              onParamChange({ flow_speed: parseFloat(e.target.value) })
-            }
-          />
-        </label>
-
-        <label className="flex flex-col gap-1 text-xs">
-          <div className="flex justify-between text-slate-300">
-            <span>Интенсивность вихрей</span>
-            <span className="font-mono text-sky-300">
-              {Number(params.vortex_strength).toFixed(2)}
-            </span>
-          </div>
-          <input
-            type="range"
-            min={0}
-            max={2.2}
-            step={0.05}
-            value={Number(params.vortex_strength)}
-            onChange={(e) =>
-              onParamChange({ vortex_strength: parseFloat(e.target.value) })
-            }
-          />
-        </label>
-
-        <label className="flex flex-col gap-1 text-xs">
-          <div className="flex justify-between text-slate-300">
-            <span>Частота схода вихрей</span>
-            <span className="font-mono text-sky-300">
-              {Number(params.shedding_freq).toFixed(2)} Гц
-            </span>
-          </div>
-          <input
-            type="range"
-            min={0.4}
-            max={3.0}
-            step={0.05}
-            value={Number(params.shedding_freq)}
-            onChange={(e) =>
-              onParamChange({ shedding_freq: parseFloat(e.target.value) })
-            }
-          />
-        </label>
-
-        <label className="flex flex-col gap-1 text-xs">
-          <div className="flex justify-between text-slate-300">
-            <span>Радиус цилиндра</span>
-            <span className="font-mono text-sky-300">
-              {(Number(params.radius_ratio) * 100).toFixed(1)}%
-            </span>
-          </div>
-          <input
-            type="range"
-            min={0.06}
-            max={0.22}
-            step={0.005}
-            value={Number(params.radius_ratio)}
-            onChange={(e) =>
-              onParamChange({ radius_ratio: parseFloat(e.target.value) })
-            }
-          />
-        </label>
-
-        <label className="flex flex-col gap-1 text-xs">
-          <div className="flex justify-between text-slate-300">
-            <span>Целевой FPS сервера</span>
-            <span className="font-mono text-sky-300">
-              {sessionState.target_fps} FPS
-            </span>
-          </div>
-          <input
-            type="range"
-            min={15}
-            max={90}
-            step={5}
-            value={sessionState.target_fps}
-            onChange={(e) =>
-              onParamChange({ target_fps: parseInt(e.target.value, 10) })
-            }
-          />
-        </label>
       </section>
 
-      {/* Diagnostics Card */}
-      <section className="mt-auto rounded-xl border border-slate-800/80 bg-slate-900/50 p-3 text-[11px] text-slate-400">
-        <div className="mb-1.5 font-semibold text-slate-200">
-          {solver?.label ?? "GPU Benchmark"}
-        </div>
-        <div className="grid grid-cols-2 gap-y-1 font-mono">
-          <span>Бэкенд:</span>
-          <span className="text-right text-slate-200">
-            {runtime?.arch.toUpperCase() ?? "—"}
-          </span>
-          <span>Taichi:</span>
-          <span className="text-right text-slate-200">
-            {runtime ? `v${runtime.taichi_version}` : "—"}
-          </span>
-          <span>Размер кадра:</span>
-          <span className="text-right text-slate-200">
-            {telemetry ? `${(telemetry.frame_bytes / 1024).toFixed(1)} КБ` : "—"}
-          </span>
-          <span>Кодирование:</span>
-          <span className="text-right text-slate-200">
-            {telemetry ? `${telemetry.encode_ms.toFixed(2)} мс` : "—"}
-          </span>
-          <span>Дин. давление q:</span>
-          <span className="text-right text-slate-200">
-            {telemetry?.metrics?.dynamic_pressure_pa !== undefined
-              ? `${telemetry.metrics.dynamic_pressure_pa.toFixed(1)} Па`
-              : "—"}
-          </span>
-        </div>
+      {/* 5. Compact Key-Value Diagnostics Table */}
+      <section className="px-3.5 py-3">
+        <SectionHeading title="Диагностика" />
+        <table className="font-mono-tabular w-full border-collapse text-[11px]">
+          <tbody>
+            {[
+              ["Солвер", solver?.name ?? "—"],
+              ["Бэкенд", runtime ? runtime.arch.toUpperCase() : "—"],
+              ["Taichi", runtime ? `v${runtime.taichi_version}` : "—"],
+              [
+                "Размер кадра",
+                telemetry ? `${(telemetry.frame_bytes / 1024).toFixed(1)} КБ` : "—",
+              ],
+              [
+                "Кодирование",
+                telemetry ? `${telemetry.encode_ms.toFixed(2)} мс` : "—",
+              ],
+              [
+                "Дин. напор q",
+                telemetry?.metrics?.dynamic_pressure_pa !== undefined
+                  ? `${telemetry.metrics.dynamic_pressure_pa.toFixed(1)} Па`
+                  : "—",
+              ],
+            ].map(([label, value]) => (
+              <tr
+                key={label}
+                className="border-b last:border-b-0"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <td
+                  className="py-1 pr-2"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {label}
+                </td>
+                <td
+                  className="py-1 text-right font-medium"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {value}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </section>
     </aside>
   );

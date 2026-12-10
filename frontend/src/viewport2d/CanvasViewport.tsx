@@ -15,7 +15,7 @@ interface CanvasViewportProps {
   onProbeLeave: () => void;
 }
 
-function formatBound(value: number): string {
+function formatTick(value: number): string {
   const abs = Math.abs(value);
   if (abs >= 100) return value.toFixed(0);
   if (abs >= 10) return value.toFixed(1);
@@ -96,7 +96,6 @@ export function CanvasViewport({
     );
     offCtx.putImageData(imageDataRef.current, 0, 0);
 
-    // Sync display canvas pixel dimensions to crisp container DPR
     const rect = displayCanvas.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const targetW = Math.max(1, Math.round(rect.width * dpr));
@@ -160,70 +159,114 @@ export function CanvasViewport({
   };
 
   const cmap = COLORMAPS[colormapId];
-  const midVal = (bounds.min + bounds.max) * 0.5;
   const units = fieldSpec?.units ?? "";
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map(
+    (t) => bounds.min + t * (bounds.max - bounds.min),
+  );
 
   return (
-    <div className="relative flex shrink-0 flex-col items-center justify-center bg-[radial-gradient(circle_at_center,_#0f172a_0%,_#020617_100%)] p-4 lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:p-6">
-      {/* Subtle wind tunnel container */}
-      <div className="relative flex w-full max-w-6xl flex-col gap-3">
-        <div className="flex items-center justify-between text-xs text-slate-400">
-          <div className="flex items-center gap-2">
-            <span className="inline-block h-2 w-2 rounded-full bg-sky-400/80" />
-            <span className="font-medium text-slate-200">
+    <div
+      className="relative flex shrink-0 flex-col items-center justify-center p-4 lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:p-6"
+      style={{ backgroundColor: "var(--bg-stage)" }}
+    >
+      <div
+        className="flex w-full flex-col gap-2.5"
+        style={{ maxWidth: "min(1160px, max(480px, calc((100vh - 210px) * 2)))" }}
+      >
+        {/* Plot Header Caption */}
+        <div
+          className="flex items-baseline justify-between text-[12px]"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <div className="flex items-baseline gap-2">
+            <span
+              className="font-semibold"
+              style={{ color: "var(--text-primary)" }}
+            >
               {fieldSpec?.label ?? "Поле потока"}
             </span>
-            <span className="text-slate-500">·</span>
-            <span className="font-mono text-slate-400">
-              {bounds.w} × {bounds.h} ({(bounds.w * bounds.h).toLocaleString("ru-RU")} ячеек)
+            {units && (
+              <span className="font-mono-tabular text-[11px]">[{units}]</span>
+            )}
+            <span
+              className="font-mono-tabular text-[11px]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              — {bounds.w} × {bounds.h}
             </span>
           </div>
-          <div className="font-mono text-[11px] text-slate-400">
-            Направление потока → X
-          </div>
+          <span
+            className="font-mono-tabular text-[11px]"
+            style={{ color: "var(--text-muted)" }}
+          >
+            Вход: слева (U∞ → +X)
+          </span>
         </div>
 
-        {/* 2:1 Wind Tunnel Aspect Frame */}
-        <div className="relative aspect-[2/1] w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-950 shadow-2xl shadow-black/60 ring-1 ring-white/5">
+        {/* Crisp 1px-bordered 2:1 Simulation Plot Frame */}
+        <div
+          className="relative aspect-[2/1] w-full overflow-hidden rounded-[2px] border"
+          style={{
+            borderColor: "var(--border-strong)",
+            backgroundColor: "var(--bg-surface)",
+          }}
+        >
           <canvas
             ref={displayCanvasRef}
             onMouseMove={handleMouseMove}
             onMouseLeave={handleMouseLeave}
-            className="h-full w-full cursor-crosshair block"
+            className="block h-full w-full cursor-crosshair"
           />
 
-          {/* Waiting state overlay */}
+          {/* Waiting Overlay */}
           {frameVersion === 0 && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/85 backdrop-blur-xs">
-              <div className="h-6 w-6 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
-              <span className="text-xs font-medium text-slate-300">
-                Подключение к GPU-потоку AeroLab...
-              </span>
+            <div
+              className="absolute inset-0 flex items-center justify-center text-[12px]"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              Ожидание потока данных от сервера…
             </div>
           )}
 
-          {/* Live Hover Probe HUD */}
+          {/* Crisp Matte Engineering Probe Box */}
           {hoverInfo && (
-            <div className="pointer-events-none absolute top-3 left-3 rounded-lg border border-slate-700/80 bg-slate-950/85 px-3 py-2 font-mono text-[11px] text-slate-200 shadow-lg backdrop-blur-md">
-              <div className="flex items-center gap-3 text-slate-400">
-                <span>
-                  x=<strong className="text-slate-100">{hoverInfo.x}</strong>
+            <div
+              className="font-mono-tabular pointer-events-none absolute top-2.5 left-2.5 rounded-[2px] border px-2.5 py-1.5 text-[11px]"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+                color: "var(--text-primary)",
+                boxShadow: "0 1px 3px rgba(0,0,0,0.12)",
+              }}
+            >
+              <div className="flex items-center gap-3">
+                <span style={{ color: "var(--text-muted)" }}>
+                  i=<strong style={{ color: "var(--text-primary)" }}>{hoverInfo.x}</strong>
                 </span>
-                <span>
-                  y=<strong className="text-slate-100">{hoverInfo.y}</strong>
+                <span style={{ color: "var(--text-muted)" }}>
+                  j=<strong style={{ color: "var(--text-primary)" }}>{hoverInfo.y}</strong>
                 </span>
                 {hoverInfo.isSolid ? (
-                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-amber-300">
-                    ПРЕПЯТСТВИЕ
+                  <span className="font-semibold" style={{ color: "var(--status-warn)" }}>
+                    Твёрдое тело
                   </span>
                 ) : (
-                  <span className="text-sky-300">
-                    {formatBound(hoverInfo.approxVal)} {units}
+                  <span className="font-semibold">
+                    {formatTick(hoverInfo.approxVal)} {units}
                   </span>
                 )}
               </div>
               {probeData && !probeData.is_solid && (
-                <div className="mt-1 flex items-center gap-3 border-t border-slate-800 pt-1 text-[10px] text-slate-300">
+                <div
+                  className="mt-1 flex items-center gap-3 border-t pt-1 text-[10px]"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
                   <span>|V|={probeData.speed.toFixed(2)} м/с</span>
                   <span>ω={probeData.vorticity.toFixed(2)} 1/с</span>
                   <span>Δp={probeData.pressure.toFixed(1)} Па</span>
@@ -233,26 +276,47 @@ export function CanvasViewport({
           )}
         </div>
 
-        {/* Scientific Colorbar Legend */}
-        <div className="flex items-center gap-4 rounded-xl border border-slate-800/80 bg-slate-900/60 px-4 py-2.5 backdrop-blur-xs">
-          <span className="text-xs font-medium text-slate-300 whitespace-nowrap">
-            {cmap.label}
-          </span>
-          <div className="flex flex-1 flex-col gap-1">
-            <div
-              className="h-2.5 w-full rounded-full ring-1 ring-white/10"
-              style={{ background: cmap.cssGradient }}
-            />
-            <div className="flex justify-between font-mono text-[11px] text-slate-400">
-              <span>
-                {formatBound(bounds.min)} {units}
-              </span>
-              <span>
-                {formatBound(midVal)} {units}
-              </span>
-              <span>
-                {formatBound(bounds.max)} {units}
-              </span>
+        {/* Scientific 5-Tick Colorbar Scale */}
+        <div
+          className="rounded-[2px] border px-3 py-2"
+          style={{
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--border)",
+          }}
+        >
+          <div className="flex items-center gap-3">
+            <span
+              className="w-16 shrink-0 text-[11px] font-medium"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {cmap.label}
+            </span>
+            <div className="flex flex-1 flex-col">
+              <div
+                className="h-2.5 w-full rounded-[1px] border"
+                style={{
+                  background: cmap.cssGradient,
+                  borderColor: "rgba(0,0,0,0.2)",
+                }}
+              />
+              {/* Tick marks + numeric labels */}
+              <div className="mt-1 flex justify-between">
+                {ticks.map((val, idx) => (
+                  <div key={idx} className="flex flex-col items-center">
+                    <span
+                      className="mb-0.5 block h-1 w-px"
+                      style={{ backgroundColor: "var(--border-strong)" }}
+                    />
+                    <span
+                      className="font-mono-tabular text-[10px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {formatTick(val)}
+                      {idx === ticks.length - 1 && units ? ` ${units}` : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </div>

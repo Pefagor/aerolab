@@ -157,14 +157,14 @@ export function renderScalarFieldToRgba(
         (row + 1 < height && obstacleU8[i + width] === 0);
 
       if (isEdge) {
-        rgbaOut[outIdx] = 226;
-        rgbaOut[outIdx + 1] = 232;
-        rgbaOut[outIdx + 2] = 240;
+        rgbaOut[outIdx] = 28;
+        rgbaOut[outIdx + 1] = 31;
+        rgbaOut[outIdx + 2] = 36;
         rgbaOut[outIdx + 3] = 255;
       } else {
-        rgbaOut[outIdx] = 24;
-        rgbaOut[outIdx + 1] = 32;
-        rgbaOut[outIdx + 2] = 48;
+        rgbaOut[outIdx] = 68;
+        rgbaOut[outIdx + 1] = 74;
+        rgbaOut[outIdx + 2] = 84;
         rgbaOut[outIdx + 3] = 255;
       }
       continue;

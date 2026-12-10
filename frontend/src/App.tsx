@@ -11,7 +11,8 @@ import type {
 } from "./api/types";
 import { SimWebSocketClient } from "./api/wsClient";
 import { ControlPanel } from "./components/ControlPanel";
-import { TelemetryBar } from "./components/TelemetryBar";
+import { StatusBar } from "./components/StatusBar";
+import { type ThemeMode, WorkbenchToolbar } from "./components/WorkbenchToolbar";
 import { CanvasViewport } from "./viewport2d/CanvasViewport";
 
 const INITIAL_SESSION_STATE: SessionState = {
@@ -27,7 +28,18 @@ const INITIAL_SESSION_STATE: SessionState = {
   },
 };
 
+function getInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem("aerolab-theme");
+    if (saved === "dark" || saved === "light") return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return "light";
+}
+
 export function App() {
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [solver, setSolver] = useState<SolverInfo | null>(null);
@@ -48,12 +60,20 @@ export function App() {
   const latestObstacleRef = useRef<BinaryFrame | null>(null);
   const clientRef = useRef<SimWebSocketClient | null>(null);
 
-  // Rolling client-side frame rate & byte throughput counters
   const statsWindowRef = useRef({
     lastTick: performance.now(),
     frames: 0,
     bytes: 0,
   });
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem("aerolab-theme", theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
 
   useEffect(() => {
     const client = new SimWebSocketClient({
@@ -127,6 +147,10 @@ export function App() {
     clientRef.current?.reset();
   }, []);
 
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === "light" ? "dark" : "light"));
+  }, []);
+
   const handleSelectField = useCallback(
     (fieldName: string) => {
       setSessionState((prev) => ({ ...prev, active_field: fieldName }));
@@ -173,14 +197,22 @@ export function App() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100 lg:h-screen lg:overflow-hidden">
-      <TelemetryBar
+    <div
+      className="flex min-h-screen flex-col lg:h-screen lg:overflow-hidden"
+      style={{
+        backgroundColor: "var(--bg-app)",
+        color: "var(--text-primary)",
+      }}
+    >
+      <WorkbenchToolbar
         status={status}
         runtime={runtime}
-        renderFps={renderFps}
-        rttMs={rttMs}
-        bandwidthMBps={bandwidthMBps}
-        telemetry={telemetry}
+        sessionState={sessionState}
+        theme={theme}
+        onTogglePause={handleTogglePause}
+        onStepOnce={handleStepOnce}
+        onReset={handleReset}
+        onToggleTheme={handleToggleTheme}
       />
 
       <main className="flex flex-1 flex-col lg:min-h-0 lg:flex-row">
@@ -205,9 +237,6 @@ export function App() {
           colormapId={colormapId}
           smoothRendering={smoothRendering}
           showObstacle={showObstacle}
-          onTogglePause={handleTogglePause}
-          onStepOnce={handleStepOnce}
-          onReset={handleReset}
           onSelectField={handleSelectField}
           onSelectColormap={setColormapId}
           onResize={handleResize}
@@ -216,6 +245,17 @@ export function App() {
           onToggleObstacle={setShowObstacle}
         />
       </main>
+
+      <StatusBar
+        status={status}
+        runtime={runtime}
+        renderFps={renderFps}
+        rttMs={rttMs}
+        bandwidthMBps={bandwidthMBps}
+        telemetry={telemetry}
+        gridWidth={solver?.width ?? 384}
+        gridHeight={solver?.height ?? 192}
+      />
     </div>
   );
 }

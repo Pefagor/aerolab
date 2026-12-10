@@ -1,15 +1,138 @@
 @import "tailwindcss";
 
+:root {
+  --bg-app: #f3f4f6;
+  --bg-surface: #ffffff;
+  --bg-panel: #f8f9fa;
+  --bg-stage: #e9ecef;
+  --bg-statusbar: #efefef;
+  --bg-control: #ffffff;
+  --bg-control-hover: #eef0f3;
+  --bg-control-active: #e6eef8;
+
+  --border: #d4d7dc;
+  --border-subtle: #e3e5e8;
+  --border-strong: #b4b9c2;
+
+  --text-primary: #181a1f;
+  --text-secondary: #4b515c;
+  --text-muted: #767d8a;
+
+  --accent: #1d5fa7;
+  --accent-hover: #174d88;
+  --accent-text: #ffffff;
+
+  --status-ok: #1f7a4c;
+  --status-warn: #a16207;
+  --status-err: #b42318;
+
+  --slider-track: #cfd4dc;
+  --slider-thumb: #1d5fa7;
+  --slider-thumb-border: #ffffff;
+
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-app: #1b1c1e;
+  --bg-surface: #232427;
+  --bg-panel: #202124;
+  --bg-stage: #161719;
+  --bg-statusbar: #1d1e20;
+  --bg-control: #2a2b2f;
+  --bg-control-hover: #33353a;
+  --bg-control-active: #27374b;
+
+  --border: #36383e;
+  --border-subtle: #2c2e33;
+  --border-strong: #4b4e57;
+
+  --text-primary: #e4e6ea;
+  --text-secondary: #a8adb8;
+  --text-muted: #7a808c;
+
+  --accent: #4c86c6;
+  --accent-hover: #5e96d4;
+  --accent-text: #ffffff;
+
+  --status-ok: #3ea86e;
+  --status-warn: #d49b38;
+  --status-err: #d9534f;
+
+  --slider-track: #42454d;
+  --slider-thumb: #c8cdd6;
+  --slider-thumb-border: #202124;
+
+  color-scheme: dark;
+}
+
 @layer base {
   html,
   body,
   #root {
     height: 100%;
     margin: 0;
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI",
+      Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
   }
 
-  /* Custom sleek range slider styling */
-  input[type="range"] {
-    accent-color: #38bdf8;
+  .font-mono-tabular {
+    font-family:
+      "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+      monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Technical flat range input */
+  input[type="range"].sci-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 16px;
+    background: transparent;
+    cursor: pointer;
+    margin: 0;
+  }
+
+  input[type="range"].sci-slider:focus {
+    outline: none;
+  }
+
+  input[type="range"].sci-slider::-webkit-slider-runnable-track {
+    height: 3px;
+    border-radius: 1px;
+    background: var(--slider-track);
+  }
+
+  input[type="range"].sci-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 11px;
+    height: 11px;
+    margin-top: -4px;
+    border-radius: 2px;
+    background: var(--slider-thumb);
+    border: 1px solid var(--slider-thumb-border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  }
+
+  input[type="range"].sci-slider::-moz-range-track {
+    height: 3px;
+    border-radius: 1px;
+    background: var(--slider-track);
+  }
+
+  input[type="range"].sci-slider::-moz-range-thumb {
+    width: 11px;
+    height: 11px;
+    border-radius: 2px;
+    background: var(--slider-thumb);
+    border: 1px solid var(--slider-thumb-border);
   }
 }
