@@ -5,21 +5,52 @@ import type {
   EngineeringConfig,
   EngineeringPayload,
   FluidPresetId,
+  Preset3DId,
   PresetId,
   RuntimeInfo,
   SessionState,
+  SliceAxis,
   SolverCatalogItem,
   SolverInfo,
   TelemetryMessage,
 } from "../api/types";
-import type { PresetUpdatePayload } from "../api/wsClient";
+import type {
+  Preset3DUpdatePayload,
+  PresetUpdatePayload,
+} from "../api/wsClient";
 import { COLORMAP_LIST } from "../viewport2d/colormaps";
 import { CpChart } from "./CpChart";
 
-const GRID_PRESETS: Array<{ label: string; width: number; height: number }> = [
+const GRID_PRESETS_2D: Array<{ label: string; width: number; height: number }> = [
   { label: "256×128", width: 256, height: 128 },
   { label: "384×192", width: 384, height: 192 },
   { label: "512×256", width: 512, height: 256 },
+];
+
+const GRID_PRESETS_3D: Array<{
+  label: string;
+  width: number;
+  height: number;
+  depth: number;
+}> = [
+  { label: "96×48×48", width: 96, height: 48, depth: 48 },
+  { label: "128×64×64", width: 128, height: 64, depth: 64 },
+  { label: "160×80×80", width: 160, height: 80, depth: 80 },
+];
+
+const GEOMETRY_PRESETS_3D: Array<{ id: Preset3DId; label: string }> = [
+  { id: "sphere", label: "Сфера" },
+  { id: "wing", label: "Крыло" },
+  { id: "ahmed", label: "Ahmed" },
+  { id: "box", label: "Куб" },
+  { id: "cylinder", label: "Цилиндр" },
+  { id: "empty", label: "Пусто" },
+];
+
+const SLICE_AXES: Array<{ id: SliceAxis; label: string }> = [
+  { id: "xy", label: "XY (сбоку)" },
+  { id: "xz", label: "XZ (сверху)" },
+  { id: "yz", label: "YZ (спереди)" },
 ];
 
 const GEOMETRY_PRESETS: Array<{ id: PresetId; label: string }> = [
@@ -57,11 +88,12 @@ interface ControlPanelProps {
   onSelectField: (fieldName: string) => void;
   onSelectColormap: (id: ColormapId) => void;
   onSelectPreset: (payload: PresetUpdatePayload) => void;
+  onSelectPreset3D: (payload: Preset3DUpdatePayload) => void;
   onUpdateEngineering: (
     cfg: Partial<EngineeringConfig>,
     applyBenchmark?: boolean,
   ) => void;
-  onResize: (width: number, height: number) => void;
+  onResize: (width: number, height: number, depth?: number) => void;
   onParamChange: (patch: Record<string, number | boolean | string>) => void;
   onToggleSmooth: (val: boolean) => void;
   onToggleObstacle: (val: boolean) => void;
@@ -103,6 +135,7 @@ export function ControlPanel({
   onSelectField,
   onSelectColormap,
   onSelectPreset,
+  onSelectPreset3D,
   onUpdateEngineering,
   onResize,
   onParamChange,
@@ -111,19 +144,54 @@ export function ControlPanel({
 }: ControlPanelProps) {
   const { params } = sessionState;
   const solverName = solver?.name ?? "lbm_2d";
-  const isLbm = solverName === "lbm_2d" || solverName === "lbm_les_2d";
-  const isLes = solverName === "lbm_les_2d";
-  const isStable = solverName === "stable_2d";
+  const is3D = (solver?.dimension ?? 2) === 3;
+  const isLbm =
+    solverName === "lbm_2d" ||
+    solverName === "lbm_les_2d" ||
+    solverName === "lbm_3d";
+  const isLes = solverName === "lbm_les_2d" || solverName === "lbm_3d";
+  const isStable = solverName === "stable_2d" || solverName === "stable_3d";
   const isPanel = solverName === "panel_2d";
   const isEng = mode === "engineering";
 
-  const activeWidth = solver?.width ?? 384;
-  const activeHeight = solver?.height ?? 192;
+  const activeWidth = solver?.width ?? (is3D ? 96 : 384);
+  const activeHeight = solver?.height ?? (is3D ? 48 : 192);
+  const activeDepth = solver?.depth ?? 48;
 
   const activePreset = (params.preset ?? (isPanel ? "naca" : "cylinder")) as PresetId;
+  const activePreset3D = (params.preset_3d ?? "sphere") as Preset3DId;
   const nacaCode = String(params.naca_code ?? "2412");
   const aoaDeg = Number(params.aoa_deg ?? 0);
-  const sizeRatio = Number(params.size_ratio ?? 0.22);
+  const pitchDeg = Number(params.pitch_deg ?? 8);
+  const yawDeg = Number(params.yaw_deg ?? 0);
+  const sizeRatio = Number(params.size_ratio ?? (is3D ? 0.32 : 0.22));
+  const spanRatio = Number(params.span_ratio ?? 0.62);
+  const sliceAxis = (params.slice_axis ?? "xy") as SliceAxis;
+  const slicePos = Number(params.slice_pos ?? 0.5);
+  const sliceIndex = Number(
+    params.slice_index ??
+      Math.round(
+        slicePos *
+          ((sliceAxis === "xz"
+            ? activeHeight
+            : sliceAxis === "yz"
+              ? activeWidth
+              : activeDepth) -
+            1),
+      ),
+  );
+  const sliceDimMax =
+    sliceAxis === "xz"
+      ? activeHeight
+      : sliceAxis === "yz"
+        ? activeWidth
+        : activeDepth;
+  const sliceCoordName =
+    sliceAxis === "xz" ? "y" : sliceAxis === "yz" ? "x" : "z";
+
+  const solvers2D = availableSolvers.filter((s) => s.dimension === 2);
+  const solvers3D = availableSolvers.filter((s) => s.dimension === 3);
+  const visibleSolvers = is3D ? solvers3D : solvers2D;
 
   const uInlet = Number(params.u_inlet ?? (isStable ? 1.4 : isPanel ? 1.0 : 0.085));
   const viscosity = Number(params.viscosity ?? (isLes ? 0.003 : 0.02));
@@ -185,6 +253,18 @@ export function ControlPanel({
     });
   };
 
+  const applyPreset3DPatch = (patch: Partial<Preset3DUpdatePayload>) => {
+    onSelectPreset3D({
+      preset_3d: patch.preset_3d ?? activePreset3D,
+      naca_code: patch.naca_code ?? nacaCode,
+      pitch_deg: patch.pitch_deg ?? pitchDeg,
+      yaw_deg: patch.yaw_deg ?? yawDeg,
+      size_ratio: patch.size_ratio ?? sizeRatio,
+      span_ratio: patch.span_ratio ?? spanRatio,
+      reset_flow: patch.reset_flow ?? true,
+    });
+  };
+
   const metrics = telemetry?.metrics;
   const reynolds = isEng ? (engMap?.re_effective ?? metrics?.reynolds) : metrics?.reynolds;
   const tau = metrics?.tau;
@@ -218,12 +298,51 @@ export function ControlPanel({
     : isStable
       ? [
           ["Бэкенд", runtime ? `${runtime.arch.toUpperCase()} · Taichi` : "—"],
+          ...(is3D
+            ? [
+                [
+                  "3D-объём",
+                  `${activeWidth}×${activeHeight}×${activeDepth}`,
+                ] as [string, string],
+                [
+                  "A_ref / A_лоб",
+                  metrics?.ref_area !== undefined
+                    ? `${metrics.ref_area.toFixed(0)} / ${(metrics.frontal_area ?? metrics.ref_area).toFixed(0)}`
+                    : "—",
+                ] as [string, string],
+                [
+                  "Частицы GPU",
+                  String(solver?.n_particles ?? 1536),
+                ] as [string, string],
+              ]
+            : []),
           ["Макс. |u|", maxSpeed !== undefined ? `${maxSpeed.toFixed(3)} яч/шаг` : "—"],
           ["Макс. |∇·u|", maxDiv !== undefined ? maxDiv.toExponential(1) : "—"],
-          ["Ячеек тела", solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—"],
+          [
+            is3D ? "Вокселей тела" : "Ячеек тела",
+            solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—",
+          ],
         ]
       : [
           ["Бэкенд", runtime ? `${runtime.arch.toUpperCase()} · Taichi` : "—"],
+          ...(is3D
+            ? [
+                [
+                  "3D-объём",
+                  `${activeWidth}×${activeHeight}×${activeDepth}`,
+                ] as [string, string],
+                [
+                  "A_ref / A_лоб",
+                  metrics?.ref_area !== undefined
+                    ? `${metrics.ref_area.toFixed(0)} / ${(metrics.frontal_area ?? metrics.ref_area).toFixed(0)}`
+                    : "—",
+                ] as [string, string],
+                [
+                  "Частицы GPU",
+                  String(solver?.n_particles ?? 1536),
+                ] as [string, string],
+              ]
+            : []),
           ["Релаксация τ", tau !== undefined ? tau.toFixed(4) : "—"],
           ...(isLes
             ? [
@@ -234,7 +353,10 @@ export function ControlPanel({
               ]
             : []),
           ["Макс. |u|", maxSpeed !== undefined ? `${maxSpeed.toFixed(4)} lu/ts` : "—"],
-          ["Ячеек тела", solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—"],
+          [
+            is3D ? "Вокселей тела" : "Ячеек тела",
+            solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—",
+          ],
         ];
 
   return (
@@ -245,14 +367,55 @@ export function ControlPanel({
         borderColor: "var(--border)",
       }}
     >
-      {/* 1. Physics Method Selector */}
+      {/* 1. Dimension (2D / 3D) & Physics Method Selector */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <SectionHeading title="Физический метод (2D)" />
+        <div className="mb-1.5 flex items-center justify-between">
+          <h2
+            className="text-[11px] font-semibold uppercase tracking-wide"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            Физический метод
+          </h2>
+          <div
+            className="flex overflow-hidden rounded-[3px] border text-[10.5px]"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (is3D) onSelectSolver(solvers2D[0]?.name ?? "lbm_2d");
+              }}
+              className="px-2 py-0.5 transition-colors"
+              style={{
+                backgroundColor: !is3D ? "var(--accent)" : "var(--bg-control)",
+                color: !is3D ? "var(--accent-text)" : "var(--text-secondary)",
+                fontWeight: !is3D ? 600 : 400,
+              }}
+            >
+              2D
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!is3D) onSelectSolver(solvers3D[0]?.name ?? "lbm_3d");
+              }}
+              className="border-l px-2 py-0.5 transition-colors"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: is3D ? "var(--accent)" : "var(--bg-control)",
+                color: is3D ? "var(--accent-text)" : "var(--text-secondary)",
+                fontWeight: is3D ? 600 : 400,
+              }}
+            >
+              3D GPU
+            </button>
+          </div>
+        </div>
         <div className="grid grid-cols-2 gap-1">
-          {availableSolvers.map((item) => {
+          {visibleSolvers.map((item) => {
             const active = item.name === solverName;
             return (
               <button
@@ -283,6 +446,66 @@ export function ControlPanel({
           </p>
         )}
       </section>
+
+      {/* 1b. 3D Orthogonal Slice Selector (XY / XZ / YZ) */}
+      {is3D && (
+        <section
+          className="border-b px-3.5 py-2.5"
+          style={{ borderColor: "var(--border-subtle)" }}
+        >
+          <SectionHeading
+            title="Срез 3D-объёма"
+            note={`${sliceCoordName} = ${sliceIndex} / ${sliceDimMax}`}
+          />
+          <div className="grid grid-cols-3 gap-1">
+            {SLICE_AXES.map((ax) => {
+              const active = sliceAxis === ax.id;
+              return (
+                <button
+                  key={ax.id}
+                  type="button"
+                  onClick={() => onParamChange({ slice_axis: ax.id })}
+                  className="rounded-[3px] border px-1.5 py-1 text-[10.5px] transition-colors"
+                  style={{
+                    backgroundColor: active
+                      ? "var(--bg-control-active)"
+                      : "var(--bg-control)",
+                    borderColor: active ? "var(--accent)" : "var(--border)",
+                    color: "var(--text-primary)",
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {ax.label}
+                </button>
+              );
+            })}
+          </div>
+          <label className="mt-2 flex flex-col gap-0.5 text-[12px]">
+            <div className="flex items-baseline justify-between">
+              <span style={{ color: "var(--text-secondary)" }}>
+                Позиция среза
+              </span>
+              <span
+                className="font-mono-tabular font-medium"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {(slicePos * 100).toFixed(0)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="sci-slider"
+              min={0.04}
+              max={0.96}
+              step={0.02}
+              value={slicePos}
+              onChange={(e) =>
+                onParamChange({ slice_pos: parseFloat(e.target.value) })
+              }
+            />
+          </label>
+        </section>
+      )}
 
       {/* 2. Engineering SI Inputs & Stability Guardrails (Engineering Mode Only) */}
       {isEng && (
@@ -488,144 +711,314 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 5. Geometry & Airfoil Presets */}
+      {/* 5. Geometry & Airfoil Presets (2D or 3D) */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <SectionHeading title="Геометрия препятствия" />
-        <div className={`grid gap-1 ${isPanel ? "grid-cols-2" : "grid-cols-3"}`}>
-          {visiblePresets.map((p) => {
-            const active = activePreset === p.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => {
-                  const defaultSize = p.id === "naca" ? 0.28 : 0.22;
-                  const defaultAoa = p.id === "naca" ? 8.0 : 0.0;
-                  applyPresetPatch({
-                    preset: p.id,
-                    size_ratio: defaultSize,
-                    aoa_deg: defaultAoa,
-                  });
-                }}
-                className="rounded-[3px] border px-2 py-1.5 text-[11px] transition-colors"
-                style={{
-                  backgroundColor: active
-                    ? "var(--bg-control-active)"
-                    : "var(--bg-control)",
-                  borderColor: active ? "var(--accent)" : "var(--border)",
-                  color: "var(--text-primary)",
-                  fontWeight: active ? 600 : 400,
-                }}
-              >
-                {p.label}
-              </button>
-            );
-          })}
-        </div>
+        <SectionHeading title={is3D ? "3D-геометрия препятствия" : "Геометрия препятствия"} />
 
-        {activePreset === "naca" && (
-          <div className="mt-2 flex items-center gap-1">
-            {NACA_QUICK_CODES.map((code) => {
-              const active = nacaCode === code;
-              return (
-                <button
-                  key={code}
-                  type="button"
-                  onClick={() => applyPresetPatch({ naca_code: code })}
-                  className="font-mono-tabular flex-1 rounded-[3px] border py-1 text-[11px] transition-colors"
-                  style={{
-                    backgroundColor: active
-                      ? "var(--accent)"
-                      : "var(--bg-control)",
-                    borderColor: active ? "var(--accent)" : "var(--border)",
-                    color: active ? "var(--accent-text)" : "var(--text-primary)",
-                    fontWeight: active ? 600 : 400,
+        {is3D ? (
+          <>
+            <div className="grid grid-cols-3 gap-1">
+              {GEOMETRY_PRESETS_3D.map((p) => {
+                const active = activePreset3D === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      const defSize = p.id === "wing" ? 0.30 : p.id === "ahmed" ? 0.34 : 0.32;
+                      const defPitch = p.id === "wing" ? 8.0 : 0.0;
+                      applyPreset3DPatch({
+                        preset_3d: p.id,
+                        size_ratio: defSize,
+                        pitch_deg: defPitch,
+                        yaw_deg: 0.0,
+                      });
+                    }}
+                    className="rounded-[3px] border px-2 py-1.5 text-[11px] transition-colors"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--bg-control-active)"
+                        : "var(--bg-control)",
+                      borderColor: active ? "var(--accent)" : "var(--border)",
+                      color: "var(--text-primary)",
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activePreset3D === "wing" && (
+              <>
+                <div className="mt-2 flex items-center gap-1">
+                  {NACA_QUICK_CODES.map((code) => {
+                    const active = nacaCode === code;
+                    return (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => applyPreset3DPatch({ naca_code: code })}
+                        className="font-mono-tabular flex-1 rounded-[3px] border py-1 text-[11px] transition-colors"
+                        style={{
+                          backgroundColor: active
+                            ? "var(--accent)"
+                            : "var(--bg-control)",
+                          borderColor: active ? "var(--accent)" : "var(--border)",
+                          color: active ? "var(--accent-text)" : "var(--text-primary)",
+                          fontWeight: active ? 600 : 400,
+                        }}
+                      >
+                        {code}
+                      </button>
+                    );
+                  })}
+                </div>
+                <label className="mt-2 flex flex-col gap-0.5 text-[12px]">
+                  <div className="flex items-baseline justify-between">
+                    <span style={{ color: "var(--text-secondary)" }}>Размах крыла</span>
+                    <span
+                      className="font-mono-tabular font-medium"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      {(spanRatio * 100).toFixed(0)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="sci-slider"
+                    min={0.30}
+                    max={0.82}
+                    step={0.02}
+                    value={spanRatio}
+                    onChange={(e) =>
+                      applyPreset3DPatch({ span_ratio: parseFloat(e.target.value) })
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {activePreset3D !== "empty" && activePreset3D !== "sphere" && (
+              <>
+                <label className="mt-2 flex flex-col gap-0.5 text-[12px]">
+                  <div className="flex items-baseline justify-between">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      Тангаж (Pitch α)
+                    </span>
+                    <span
+                      className="font-mono-tabular font-medium"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      {pitchDeg > 0 ? `+${pitchDeg.toFixed(1)}°` : `${pitchDeg.toFixed(1)}°`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="sci-slider"
+                    min={-20}
+                    max={25}
+                    step={1}
+                    value={pitchDeg}
+                    onChange={(e) =>
+                      applyPreset3DPatch({ pitch_deg: parseFloat(e.target.value) })
+                    }
+                  />
+                </label>
+                <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
+                  <div className="flex items-baseline justify-between">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      Рыскание (Yaw β)
+                    </span>
+                    <span
+                      className="font-mono-tabular font-medium"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      {yawDeg > 0 ? `+${yawDeg.toFixed(1)}°` : `${yawDeg.toFixed(1)}°`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="sci-slider"
+                    min={-25}
+                    max={25}
+                    step={1}
+                    value={yawDeg}
+                    onChange={(e) =>
+                      applyPreset3DPatch({ yaw_deg: parseFloat(e.target.value) })
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {activePreset3D !== "empty" && (
+              <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    {activePreset3D === "wing" ? "Хорда крыла" : "Размер тела"}
+                  </span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {(sizeRatio * 100).toFixed(0)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={0.18}
+                  max={0.48}
+                  step={0.02}
+                  value={sizeRatio}
+                  onChange={(e) =>
+                    applyPreset3DPatch({ size_ratio: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
+            )}
+          </>
+        ) : (
+          <>
+            <div className={`grid gap-1 ${isPanel ? "grid-cols-2" : "grid-cols-3"}`}>
+              {visiblePresets.map((p) => {
+                const active = activePreset === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      const defaultSize = p.id === "naca" ? 0.28 : 0.22;
+                      const defaultAoa = p.id === "naca" ? 8.0 : 0.0;
+                      applyPresetPatch({
+                        preset: p.id,
+                        size_ratio: defaultSize,
+                        aoa_deg: defaultAoa,
+                      });
+                    }}
+                    className="rounded-[3px] border px-2 py-1.5 text-[11px] transition-colors"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--bg-control-active)"
+                        : "var(--bg-control)",
+                      borderColor: active ? "var(--accent)" : "var(--border)",
+                      color: "var(--text-primary)",
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activePreset === "naca" && (
+              <div className="mt-2 flex items-center gap-1">
+                {NACA_QUICK_CODES.map((code) => {
+                  const active = nacaCode === code;
+                  return (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => applyPresetPatch({ naca_code: code })}
+                      className="font-mono-tabular flex-1 rounded-[3px] border py-1 text-[11px] transition-colors"
+                      style={{
+                        backgroundColor: active
+                          ? "var(--accent)"
+                          : "var(--bg-control)",
+                        borderColor: active ? "var(--accent)" : "var(--border)",
+                        color: active ? "var(--accent-text)" : "var(--text-primary)",
+                        fontWeight: active ? 600 : 400,
+                      }}
+                    >
+                      {code}
+                    </button>
+                  );
+                })}
+                <input
+                  type="text"
+                  maxLength={4}
+                  placeholder={nacaCode}
+                  value={customNaca}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, "").slice(0, 4);
+                    setCustomNaca(digits);
+                    if (digits.length === 4) {
+                      applyPresetPatch({ naca_code: digits });
+                    }
                   }}
-                >
-                  {code}
-                </button>
-              );
-            })}
-            <input
-              type="text"
-              maxLength={4}
-              placeholder={nacaCode}
-              value={customNaca}
-              onChange={(e) => {
-                const digits = e.target.value.replace(/\D/g, "").slice(0, 4);
-                setCustomNaca(digits);
-                if (digits.length === 4) {
-                  applyPresetPatch({ naca_code: digits });
-                }
-              }}
-              title="Введите 4-значный код NACA (например 4415)"
-              className="font-mono-tabular w-13 rounded-[3px] border px-1.5 py-1 text-center text-[11px]"
-              style={{
-                backgroundColor: "var(--bg-control)",
-                borderColor: "var(--border)",
-                color: "var(--text-primary)",
-              }}
-            />
-          </div>
-        )}
+                  title="Введите 4-значный код NACA (например 4415)"
+                  className="font-mono-tabular w-13 rounded-[3px] border px-1.5 py-1 text-center text-[11px]"
+                  style={{
+                    backgroundColor: "var(--bg-control)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </div>
+            )}
 
-        {(activePreset === "naca" ||
-          activePreset === "square" ||
-          activePreset === "wedge") && (
-          <label className="mt-2 flex flex-col gap-0.5 text-[12px]">
-            <div className="flex items-baseline justify-between">
-              <span style={{ color: "var(--text-secondary)" }}>
-                {activePreset === "naca" ? "Угол атаки α" : "Поворот тела"}
-              </span>
-              <span
-                className="font-mono-tabular font-medium"
-                style={{ color: "var(--text-primary)" }}
-              >
-                {aoaDeg > 0 ? `+${aoaDeg.toFixed(1)}°` : `${aoaDeg.toFixed(1)}°`}
-              </span>
-            </div>
-            <input
-              type="range"
-              className="sci-slider"
-              min={activePreset === "naca" ? -25 : -45}
-              max={activePreset === "naca" ? 25 : 45}
-              step={0.5}
-              value={aoaDeg}
-              onChange={(e) =>
-                applyPresetPatch({ aoa_deg: parseFloat(e.target.value) })
-              }
-            />
-          </label>
-        )}
+            {(activePreset === "naca" ||
+              activePreset === "square" ||
+              activePreset === "wedge") && (
+              <label className="mt-2 flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    {activePreset === "naca" ? "Угол атаки α" : "Поворот тела"}
+                  </span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {aoaDeg > 0 ? `+${aoaDeg.toFixed(1)}°` : `${aoaDeg.toFixed(1)}°`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={activePreset === "naca" ? -25 : -45}
+                  max={activePreset === "naca" ? 25 : 45}
+                  step={0.5}
+                  value={aoaDeg}
+                  onChange={(e) =>
+                    applyPresetPatch({ aoa_deg: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
+            )}
 
-        {activePreset !== "empty" && (
-          <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
-            <div className="flex items-baseline justify-between">
-              <span style={{ color: "var(--text-secondary)" }}>
-                {activePreset === "naca" ? "Хорда крыла" : "Размер тела"}
-              </span>
-              <span
-                className="font-mono-tabular font-medium"
-                style={{ color: "var(--text-primary)" }}
-              >
-                {(sizeRatio * 100).toFixed(0)}%
-              </span>
-            </div>
-            <input
-              type="range"
-              className="sci-slider"
-              min={activePreset === "naca" ? 0.16 : 0.08}
-              max={activePreset === "naca" ? 0.42 : 0.36}
-              step={0.01}
-              value={sizeRatio}
-              onChange={(e) =>
-                applyPresetPatch({ size_ratio: parseFloat(e.target.value) })
-              }
-            />
-          </label>
+            {activePreset !== "empty" && (
+              <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    {activePreset === "naca" ? "Хорда крыла" : "Размер тела"}
+                  </span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {(sizeRatio * 100).toFixed(0)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={activePreset === "naca" ? 0.16 : 0.08}
+                  max={activePreset === "naca" ? 0.42 : 0.36}
+                  step={0.01}
+                  value={sizeRatio}
+                  onChange={(e) =>
+                    applyPresetPatch({ size_ratio: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
+            )}
+          </>
         )}
       </section>
 
@@ -737,7 +1130,7 @@ export function ControlPanel({
                   type="range"
                   className="sci-slider"
                   min={1}
-                  max={24}
+                  max={is3D ? 10 : 24}
                   step={1}
                   value={sessionState.substeps}
                   onChange={(e) =>
@@ -972,33 +1365,60 @@ export function ControlPanel({
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <SectionHeading title="Сетка и отображение" />
+        <SectionHeading title={is3D ? "3D-сетка и отображение" : "Сетка и отображение"} />
         <div
           className="grid grid-cols-3 overflow-hidden rounded-[3px] border"
           style={{ borderColor: "var(--border)" }}
         >
-          {GRID_PRESETS.map((preset, idx) => {
-            const active =
-              preset.width === activeWidth && preset.height === activeHeight;
-            return (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={() => onResize(preset.width, preset.height)}
-                className="font-mono-tabular py-1 text-[11px] transition-colors"
-                style={{
-                  backgroundColor: active
-                    ? "var(--accent)"
-                    : "var(--bg-control)",
-                  color: active ? "var(--accent-text)" : "var(--text-primary)",
-                  borderLeft: idx > 0 ? "1px solid var(--border)" : "none",
-                  fontWeight: active ? 600 : 400,
-                }}
-              >
-                {preset.label}
-              </button>
-            );
-          })}
+          {is3D
+            ? GRID_PRESETS_3D.map((preset, idx) => {
+                const active =
+                  preset.width === activeWidth &&
+                  preset.height === activeHeight &&
+                  preset.depth === activeDepth;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() =>
+                      onResize(preset.width, preset.height, preset.depth)
+                    }
+                    className="font-mono-tabular py-1 text-[10.5px] transition-colors"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--accent)"
+                        : "var(--bg-control)",
+                      color: active ? "var(--accent-text)" : "var(--text-primary)",
+                      borderLeft: idx > 0 ? "1px solid var(--border)" : "none",
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })
+            : GRID_PRESETS_2D.map((preset, idx) => {
+                const active =
+                  preset.width === activeWidth && preset.height === activeHeight;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => onResize(preset.width, preset.height)}
+                    className="font-mono-tabular py-1 text-[11px] transition-colors"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--accent)"
+                        : "var(--bg-control)",
+                      color: active ? "var(--accent-text)" : "var(--text-primary)",
+                      borderLeft: idx > 0 ? "1px solid var(--border)" : "none",
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
         </div>
 
         <div

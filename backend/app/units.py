@@ -38,11 +38,13 @@ class UnitMapping:
     vel_scale: float  # (m/s) per (lu/ts)
     pressure_scale: float  # Pa per lattice pressure unit
     vorticity_scale: float  # (1/s) per (1/ts)
-    force_scale: float  # (N/m) per lattice force unit
+    force_scale: float  # (N/m) in 2D or (N) in 3D per lattice force unit
     q_dyn_si: float  # 0.5 * rho_si * u_si^2 [Pa]
     stability_status: str  # 'ok' | 'warning'
     stability_message: str
     is_clamped: bool
+    ref_area_m2: float = 0.0  # physical reference area [m^2] in 3D (0 in 2D)
+    force_units: str = "Н/м"  # "Н/м" (2D per unit span) | "Н" (3D)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -98,12 +100,20 @@ def compute_unit_mapping(
     *,
     char_length_cells: float,
     solver_name: str,
+    ref_area_cells: float | None = None,
 ) -> UnitMapping:
     """Map SI physical parameters to stable lattice parameters and physical conversion scales."""
+    is_3d = solver_name.endswith("_3d")
     L_lat = max(6.0, float(char_length_cells))
     re_target = (cfg.u_si * cfg.length_si) / max(cfg.nu_si, 1e-12)
     dx_m = cfg.length_si / L_lat
     q_dyn_si = 0.5 * cfg.rho_si * (cfg.u_si**2)
+    ref_area_m2 = (
+        max(1.0, float(ref_area_cells)) * (dx_m**2)
+        if (is_3d and ref_area_cells is not None)
+        else (cfg.length_si**2 if is_3d else 0.0)
+    )
+    force_units = "Н" if is_3d else "Н/м"
 
     if solver_name == "panel_2d":
         # Potential flow is inviscid (Re -> inf) and normalized to U_inf = 1.0
@@ -129,10 +139,10 @@ def compute_unit_mapping(
             is_clamped=False,
         )
 
-    if solver_name == "stable_2d":
+    if solver_name in ("stable_2d", "stable_3d"):
         u_lat = 1.2
         nu_lat_raw = (u_lat * L_lat) / max(re_target, 1.0)
-        nu_min = 0.002
+        nu_min = 0.004 if is_3d else 0.002
         nu_max = 0.35
         is_clamped = nu_lat_raw < nu_min or nu_lat_raw > nu_max
         nu_lat = max(nu_min, min(nu_max, nu_lat_raw))
@@ -158,15 +168,17 @@ def compute_unit_mapping(
             vel_scale=vel_scale,
             pressure_scale=cfg.rho_si * (vel_scale**2),
             vorticity_scale=1.0 / max(dt_s, 1e-12),
-            force_scale=cfg.rho_si * (vel_scale**2) * dx_m,
+            force_scale=cfg.rho_si * (vel_scale**2) * (dx_m**2 if is_3d else dx_m),
             q_dyn_si=q_dyn_si,
             stability_status=status,
             stability_message=msg,
             is_clamped=is_clamped,
+            ref_area_m2=ref_area_m2,
+            force_units=force_units,
         )
 
-    # LBM D2Q9 (BGK or Smagorinsky LES)
-    is_les = solver_name == "lbm_les_2d"
+    # LBM D2Q9 / D3Q19 (BGK or Smagorinsky LES)
+    is_les = solver_name in ("lbm_les_2d", "lbm_3d")
     nu_min = 0.0025 if is_les else 0.0055
     nu_max = 0.08
 
@@ -190,7 +202,7 @@ def compute_unit_mapping(
     dt_s = dx_m / max(vel_scale, 1e-12)
     pressure_scale = cfg.rho_si * (vel_scale**2)
     vorticity_scale = 1.0 / max(dt_s, 1e-12)
-    force_scale = cfg.rho_si * (vel_scale**2) * dx_m
+    force_scale = cfg.rho_si * (vel_scale**2) * (dx_m**2 if is_3d else dx_m)
 
     if is_clamped and nu_needed < nu_min:
         hint = (
@@ -233,4 +245,6 @@ def compute_unit_mapping(
         stability_status=status,
         stability_message=msg,
         is_clamped=is_clamped,
+        ref_area_m2=ref_area_m2,
+        force_units=force_units,
     )

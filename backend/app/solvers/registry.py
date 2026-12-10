@@ -8,8 +8,10 @@ from typing import Any
 from app.solvers.base import BaseSolver
 from app.solvers.demo_gpu import DemoGpuSolver
 from app.solvers.lbm_2d import Lbm2DSolver, LbmLes2DSolver
+from app.solvers.lbm_3d import Lbm3DSolver
 from app.solvers.panel_2d import Panel2DSolver
 from app.solvers.stable_2d import StableFluids2DSolver
+from app.solvers.stable_3d import StableFluids3DSolver
 
 
 @dataclass(frozen=True)
@@ -69,14 +71,41 @@ SELECTABLE_SOLVERS_2D: tuple[SolverDescriptor, ...] = (
     ),
 )
 
+SELECTABLE_SOLVERS_3D: tuple[SolverDescriptor, ...] = (
+    SolverDescriptor(
+        name="lbm_3d",
+        short_label="3D LBM D3Q19",
+        label=Lbm3DSolver.label,
+        description=Lbm3DSolver.description,
+        dimension=3,
+        supports_brush=False,
+        is_steady=False,
+        cls=Lbm3DSolver,
+    ),
+    SolverDescriptor(
+        name="stable_3d",
+        short_label="3D Stable Fluids",
+        label=StableFluids3DSolver.label,
+        description=StableFluids3DSolver.description,
+        dimension=3,
+        supports_brush=False,
+        is_steady=False,
+        cls=StableFluids3DSolver,
+    ),
+)
+
+SELECTABLE_SOLVERS: tuple[SolverDescriptor, ...] = (
+    SELECTABLE_SOLVERS_2D + SELECTABLE_SOLVERS_3D
+)
+
 _SOLVER_MAP: dict[str, type[BaseSolver]] = {
-    desc.name: desc.cls for desc in SELECTABLE_SOLVERS_2D
+    desc.name: desc.cls for desc in SELECTABLE_SOLVERS
 }
 _SOLVER_MAP["demo_gpu"] = DemoGpuSolver
 
 
 def list_available_solvers() -> list[dict[str, Any]]:
-    """Return serializable catalog of selectable solvers for the UI."""
+    """Return serializable catalog of selectable 2D & 3D solvers for the UI."""
     return [
         {
             "name": d.name,
@@ -87,16 +116,32 @@ def list_available_solvers() -> list[dict[str, Any]]:
             "supports_brush": d.supports_brush,
             "is_steady": d.is_steady,
         }
-        for d in SELECTABLE_SOLVERS_2D
+        for d in SELECTABLE_SOLVERS
     ]
 
 
-def create_solver(name: str, width: int = 384, height: int = 192) -> BaseSolver:
-    """Instantiate a solver by registry name and perform quick GPU warm-up."""
+def create_solver(
+    name: str,
+    width: int = 384,
+    height: int = 192,
+    depth: int | None = None,
+) -> BaseSolver:
+    """Instantiate a 2D or 3D solver by registry name and perform quick GPU warm-up."""
     cls = _SOLVER_MAP.get(name, Lbm2DSolver)
-    solver = cls(width=width, height=height)
+    if cls.dimension == 3:
+        nx = width if depth is not None else min(width, 96)
+        ny = height if depth is not None else min(height, 48)
+        nz = depth if depth is not None else ny
+        solver: BaseSolver = cls(width=nx, height=ny, depth=nz)  # type: ignore[call-arg]
+    else:
+        solver = cls(width=width, height=height)
+
     if isinstance(solver, Lbm2DSolver):
         solver.step(substeps=12)
     elif isinstance(solver, StableFluids2DSolver):
         solver.step(substeps=2)
+    elif isinstance(solver, Lbm3DSolver):
+        solver.step(substeps=4)
+    elif isinstance(solver, StableFluids3DSolver):
+        solver.step(substeps=1)
     return solver

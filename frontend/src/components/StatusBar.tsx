@@ -33,6 +33,8 @@ export function StatusBar({
 }: StatusBarProps) {
   const isConnected = status === "connected";
   const isSteady = solver?.is_steady ?? false;
+  const is3D = (solver?.dimension ?? 2) === 3;
+  const gridDepth = solver?.depth;
   const statusText =
     status === "connected"
       ? "Подключено"
@@ -48,6 +50,7 @@ export function StatusBar({
   const mach = m?.mach_lattice;
   const cd = m?.cd_avg ?? m?.cd;
   const cl = m?.cl_avg ?? m?.cl;
+  const cs = m?.cs_avg ?? m?.cs;
 
   return (
     <footer
@@ -85,7 +88,7 @@ export function StatusBar({
         </span>
 
         <span className="hidden sm:inline">
-          {gridWidth}×{gridHeight}
+          {is3D && gridDepth ? `${gridWidth}×${gridHeight}×${gridDepth}` : `${gridWidth}×${gridHeight}`}
         </span>
 
         {reynolds !== undefined && (
@@ -116,6 +119,17 @@ export function StatusBar({
                 {cl >= 0 ? `+${cl.toFixed(3)}` : cl.toFixed(3)}
               </strong>
             </span>
+            {is3D && cs !== undefined && (
+              <>
+                <span style={{ color: "var(--border-strong)" }}>|</span>
+                <span>
+                  Cs:{" "}
+                  <strong style={{ color: "var(--text-primary)" }}>
+                    {cs >= 0 ? `+${cs.toFixed(3)}` : cs.toFixed(3)}
+                  </strong>
+                </span>
+              </>
+            )}
           </>
         ) : (
           mach !== undefined && (

@@ -15,6 +15,7 @@ PROTOCOL_VERSION: Final[int] = 1
 FRAME_TYPE_FIELD_U8: Final[int] = 1
 FRAME_TYPE_FIELD_F32: Final[int] = 2
 FRAME_TYPE_OBSTACLE_U8: Final[int] = 3
+FRAME_TYPE_PARTICLES_F32: Final[int] = 4
 
 # Header layout (40 bytes, little-endian, 4-byte aligned):
 #   magic       uint32  (4)
@@ -37,6 +38,7 @@ FIELD_IDS: Final[dict[str, int]] = {
     "pressure": 2,
     "smoke": 3,
     "streamlines": 4,
+    "q_criterion": 5,
 }
 
 FIELD_ID_TO_NAME: Final[dict[int, str]] = {v: k for k, v in FIELD_IDS.items()}
@@ -148,6 +150,34 @@ def encode_obstacle_u8(
     return header + contiguous.tobytes()
 
 
+def encode_particles_f32(
+    particles: np.ndarray,
+    *,
+    step: int,
+    compute_ms: float,
+    seq: int,
+) -> bytes:
+    """Pack an (N, 4) float32 3D tracer particle array (x, y, z, speed) into a binary frame."""
+    if particles.ndim != 2 or particles.shape[1] != 4:
+        raise ValueError(f"Expected (N, 4) float32 particle array, got shape={particles.shape}")
+    contiguous = np.ascontiguousarray(particles, dtype="<f4")
+    count = contiguous.shape[0]
+    header = HEADER_STRUCT.pack(
+        FRAME_MAGIC,
+        PROTOCOL_VERSION,
+        FRAME_TYPE_PARTICLES_F32,
+        count,
+        4,
+        step,
+        0,
+        0.0,
+        1.0,
+        float(compute_ms),
+        seq,
+    )
+    return header + contiguous.tobytes()
+
+
 def decode_frame(raw: bytes) -> DecodedFrame:
     """Decode a binary AeroLab frame into metadata and a 2D numpy array."""
     if len(raw) < HEADER_SIZE:
@@ -181,6 +211,11 @@ def decode_frame(raw: bytes) -> DecodedFrame:
         if len(body) != expected:
             raise ValueError(f"Payload size mismatch: {len(body)} != {expected}")
         payload = np.frombuffer(body, dtype="<f4").reshape((height, width))
+    elif frame_type == FRAME_TYPE_PARTICLES_F32:
+        expected = width * height * 4
+        if len(body) != expected:
+            raise ValueError(f"Payload size mismatch: {len(body)} != {expected}")
+        payload = np.frombuffer(body, dtype="<f4").reshape((width, height))
     else:
         raise ValueError(f"Unknown frame type: {frame_type}")
 

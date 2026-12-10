@@ -12,6 +12,16 @@ export type ToolMode = "probe" | "brush" | "eraser";
 
 export type PresetId = "cylinder" | "naca" | "square" | "wedge" | "empty";
 
+export type Preset3DId =
+  | "sphere"
+  | "wing"
+  | "ahmed"
+  | "box"
+  | "cylinder"
+  | "empty";
+
+export type SliceAxis = "xy" | "xz" | "yz";
+
 export interface RuntimeInfo {
   arch: string;
   device_label: string;
@@ -51,6 +61,9 @@ export interface SolverInfo {
   default_substeps?: number;
   width: number;
   height: number;
+  depth?: number;
+  grid_3d?: [number, number, number];
+  n_particles?: number;
   fields: FieldSpec[];
 }
 
@@ -79,6 +92,8 @@ export interface UnitMapping {
   stability_status: "ok" | "warning";
   stability_message: string;
   is_clamped: boolean;
+  ref_area_m2?: number;
+  force_units?: string;
 }
 
 export interface EngineeringPayload {
@@ -91,9 +106,11 @@ export interface HistoryPoint {
   t_s: number;
   cd: number;
   cl: number;
+  cs?: number;
   l_over_d: number;
   fx_si: number;
   fy_si: number;
+  fz_si?: number;
   residual: number;
 }
 
@@ -107,9 +124,17 @@ export interface SolverParams {
   streamline_count?: number;
   smoke_lines?: number;
   preset?: PresetId;
+  preset_3d?: Preset3DId;
   naca_code?: string;
   aoa_deg?: number;
+  pitch_deg?: number;
+  yaw_deg?: number;
   size_ratio?: number;
+  span_ratio?: number;
+  slice_axis?: SliceAxis;
+  slice_pos?: number;
+  slice_index?: number;
+  depth?: number;
   [key: string]: number | boolean | string | undefined;
 }
 
@@ -143,7 +168,7 @@ export interface StateAckMessage {
 export interface TelemetryMessage {
   type: "telemetry";
   step: number;
-  grid: [number, number];
+  grid: number[];
   mode?: AppMode;
   paused: boolean;
   active_field: string;
@@ -162,13 +187,16 @@ export interface TelemetryMessage {
     max_div?: number;
     cd?: number;
     cl?: number;
+    cs?: number;
     cl_pressure?: number;
     l_over_d?: number;
     cd_avg?: number;
     cl_avg?: number;
+    cs_avg?: number;
     l_over_d_avg?: number;
     fx_si?: number;
     fy_si?: number;
+    fz_si?: number;
     residual?: number;
     strouhal?: number | null;
     sim_time_s?: number;
@@ -180,6 +208,10 @@ export interface TelemetryMessage {
     cp_lower?: Array<[number, number]>;
     solid_cells?: number;
     char_length?: number;
+    ref_area?: number;
+    frontal_area?: number;
+    slice_axis?: SliceAxis;
+    slice_index?: number;
     cells?: number;
     [key: string]: unknown;
   };
@@ -188,10 +220,12 @@ export interface TelemetryMessage {
 export interface ProbeData {
   x: number;
   y: number;
-  phys_y: number;
+  z?: number;
+  phys_y?: number;
   is_solid: boolean;
   ux?: number;
   uy?: number;
+  uz?: number;
   speed: number;
   vorticity: number;
   pressure: number;
@@ -200,6 +234,7 @@ export interface ProbeData {
   speed_si?: number;
   ux_si?: number;
   uy_si?: number;
+  uz_si?: number;
   pressure_si?: number;
   vorticity_si?: number;
 }

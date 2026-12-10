@@ -5,6 +5,7 @@ import type {
   ColormapId,
   FieldSpec,
   ProbeData,
+  SliceAxis,
   ToolMode,
   UnitMapping,
 } from "../api/types";
@@ -16,6 +17,10 @@ interface CanvasViewportProps {
   canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
   paintTriggerRef: React.MutableRefObject<(() => void) | null>;
   hasFrame: boolean;
+  dimension?: number;
+  sliceAxis?: SliceAxis;
+  sliceIndex?: number;
+  grid3d?: [number, number, number];
   mode: AppMode;
   unitMapping: UnitMapping | undefined;
   colormapId: ColormapId;
@@ -69,6 +74,10 @@ export function CanvasViewport({
   canvasExportRef,
   paintTriggerRef,
   hasFrame,
+  dimension = 2,
+  sliceAxis = "xy",
+  sliceIndex,
+  grid3d,
   mode,
   unitMapping,
   colormapId,
@@ -331,19 +340,30 @@ export function CanvasViewport({
     (t) => minDisplay + t * (maxDisplay - minDisplay),
   );
 
+  const is3D = dimension === 3;
+  const sliceAxisLabel =
+    sliceAxis === "xz"
+      ? `XZ (y=${sliceIndex ?? 0}/${grid3d?.[1] ?? bounds.h})`
+      : sliceAxis === "yz"
+        ? `YZ (x=${sliceIndex ?? 0}/${grid3d?.[0] ?? bounds.w})`
+        : `XY (z=${sliceIndex ?? 0}/${grid3d?.[2] ?? bounds.h})`;
+
   const hintText =
     toolMode === "brush"
       ? "ЛКМ: рисовать препятствие · ПКМ: ластик"
       : toolMode === "eraser"
         ? "ЛКМ: стирать препятствие"
-        : mode === "engineering"
-          ? "Зонд в единицах СИ (м/с, Па, 1/с)"
-          : "Поток слева направо (U∞ → +X)";
+        : is3D
+          ? `3D-срез ${sliceAxisLabel} · ${mode === "engineering" ? "СИ (м/с, Па, 1/с)" : "Поток +X"}`
+          : mode === "engineering"
+            ? "Зонд в единицах СИ (м/с, Па, 1/с)"
+            : "Поток слева направо (U∞ → +X)";
 
+  const plotAspect = bounds.w / Math.max(1, bounds.h);
   const maxPlotWidth =
     mode === "engineering"
-      ? "min(1080px, max(420px, calc((100vh - 385px) * 2)))"
-      : "min(1160px, max(480px, calc((100vh - 210px) * 2)))";
+      ? `min(1080px, max(320px, calc((100vh - 385px) * ${plotAspect.toFixed(3)})))`
+      : `min(1160px, max(320px, calc((100vh - 210px) * ${plotAspect.toFixed(3)})))`;
 
   return (
     <div
@@ -386,10 +406,11 @@ export function CanvasViewport({
           </span>
         </div>
 
-        {/* Crisp 1px-bordered 2:1 Simulation Plot Frame */}
+        {/* Crisp 1px-bordered Simulation Plot Frame (dynamic 2:1 or 1:1 for YZ slice) */}
         <div
-          className="relative aspect-[2/1] w-full overflow-hidden rounded-[2px] border"
+          className="relative w-full overflow-hidden rounded-[2px] border"
           style={{
+            aspectRatio: `${bounds.w} / ${bounds.h}`,
             borderColor: "var(--border-strong)",
             backgroundColor: "var(--bg-surface)",
           }}
@@ -451,11 +472,16 @@ export function CanvasViewport({
             >
               <div className="flex items-center gap-3">
                 <span style={{ color: "var(--text-muted)" }}>
-                  i=<strong style={{ color: "var(--text-primary)" }}>{hoverInfo.x}</strong>
+                  i=<strong style={{ color: "var(--text-primary)" }}>{probeData?.x ?? hoverInfo.x}</strong>
                 </span>
                 <span style={{ color: "var(--text-muted)" }}>
-                  j=<strong style={{ color: "var(--text-primary)" }}>{hoverInfo.y}</strong>
+                  j=<strong style={{ color: "var(--text-primary)" }}>{probeData?.z !== undefined ? probeData.y : hoverInfo.y}</strong>
                 </span>
+                {probeData?.z !== undefined && (
+                  <span style={{ color: "var(--text-muted)" }}>
+                    k=<strong style={{ color: "var(--text-primary)" }}>{probeData.z}</strong>
+                  </span>
+                )}
                 {hoverInfo.isSolid ? (
                   <span className="font-semibold" style={{ color: "var(--status-warn)" }}>
                     Твёрдое тело
@@ -480,7 +506,8 @@ export function CanvasViewport({
                       <span>|V|={probeData.speed_si.toFixed(2)} м/с</span>
                       {probeData.ux_si !== undefined && probeData.uy_si !== undefined && (
                         <span>
-                          V=({probeData.ux_si.toFixed(2)}, {probeData.uy_si.toFixed(2)}) м/с
+                          V=({probeData.ux_si.toFixed(2)}, {probeData.uy_si.toFixed(2)}
+                          {probeData.uz_si !== undefined ? `, ${probeData.uz_si.toFixed(2)}` : ""}) м/с
                         </span>
                       )}
                       {probeData.pressure_si !== undefined && (
@@ -495,7 +522,8 @@ export function CanvasViewport({
                       <span>|V|={probeData.speed.toFixed(4)}</span>
                       {probeData.ux !== undefined && probeData.uy !== undefined && (
                         <span>
-                          u=({probeData.ux.toFixed(3)}, {probeData.uy.toFixed(3)})
+                          u=({probeData.ux.toFixed(3)}, {probeData.uy.toFixed(3)}
+                          {probeData.uz !== undefined ? `, ${probeData.uz.toFixed(3)}` : ""})
                         </span>
                       )}
                       <span>ω={probeData.vorticity.toFixed(4)}</span>

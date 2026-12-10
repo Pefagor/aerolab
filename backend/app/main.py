@@ -20,13 +20,16 @@ from fastapi.staticfiles import StaticFiles
 import numpy as np
 
 from app.geometry.shapes_2d import PresetConfig, parse_naca4_code
+from app.geometry.shapes_3d import Preset3DConfig
 from app.protocol import encode_field_u8, encode_obstacle_u8
 from app.runtime import RuntimeInfo, get_runtime_info, init_taichi
 from app.solvers import (
     BaseSolver,
     Lbm2DSolver,
+    Lbm3DSolver,
     Panel2DSolver,
     StableFluids2DSolver,
+    StableFluids3DSolver,
     create_solver,
     list_available_solvers,
 )
@@ -117,6 +120,10 @@ class SimulationSession:
         # Stage 4: Global Mode & SI Engineering state
         self.mode: str = "sandbox"  # "sandbox" | "engineering"
         self.eng_config: EngineeringConfig = EngineeringConfig()
+        self.last_grid_2d: tuple[int, int] = (384, 192)
+        self.last_grid_3d: tuple[int, int, int] = (96, 48, 48)
+        self.last_preset_2d: PresetConfig = PresetConfig()
+        self.last_preset_3d: Preset3DConfig = Preset3DConfig()
         self.unit_mapping: UnitMapping = self._recompute_units()
         self.history: deque[dict[str, Any]] = deque(maxlen=360)
         self.last_metrics: dict[str, Any] = {}
@@ -124,11 +131,16 @@ class SimulationSession:
     def _char_length_cells(self) -> float:
         return float(getattr(self.solver, "_char_length", max(16.0, 0.22 * self.solver.height)))
 
+    def _ref_area_cells(self) -> float | None:
+        val = getattr(self.solver, "_ref_area", None)
+        return float(val) if val is not None else None
+
     def _recompute_units(self) -> UnitMapping:
         self.unit_mapping = compute_unit_mapping(
             self.eng_config,
             char_length_cells=self._char_length_cells(),
             solver_name=self.solver.name,
+            ref_area_cells=self._ref_area_cells(),
         )
         return self.unit_mapping
 
@@ -137,7 +149,10 @@ class SimulationSession:
         mapping = self._recompute_units()
         if self.mode != "engineering":
             return
-        if isinstance(self.solver, (Lbm2DSolver, StableFluids2DSolver)):
+        if isinstance(
+            self.solver,
+            (Lbm2DSolver, StableFluids2DSolver, Lbm3DSolver, StableFluids3DSolver),
+        ):
             self.solver.set_params(
                 {
                     "u_inlet": mapping.u_lat,
@@ -190,27 +205,56 @@ class SimulationSession:
         self.needs_telemetry_push = True
 
     def switch_solver(self, new_name: str) -> None:
-        """Swap the active solver while preserving grid size, preset, mode, and custom mask."""
+        """Swap the active 2D/3D solver while preserving grid, preset, slice, and mode."""
         if new_name == self.solver.name:
             return
 
         old_solver = self.solver
-        old_w, old_h = old_solver.width, old_solver.height
-        old_mask = old_solver.get_obstacle_mask().copy()
-        old_preset = (
-            old_solver.get_preset_config()
-            if hasattr(old_solver, "get_preset_config")
-            else PresetConfig()
-        )
+        old_dim = old_solver.dimension
         old_field = self.active_field
 
-        new_solver = create_solver(new_name, width=old_w, height=old_h)
+        # Remember current 2D or 3D geometry & grid state
+        old_mask_2d: np.ndarray | None = None
+        old_slice_axis = "xy"
+        old_slice_pos = 0.50
+        if old_dim == 2:
+            self.last_grid_2d = (old_solver.width, old_solver.height)
+            old_mask_2d = old_solver.get_obstacle_mask().copy()
+            if hasattr(old_solver, "get_preset_config"):
+                self.last_preset_2d = old_solver.get_preset_config()
+        else:
+            old_d = int(getattr(old_solver, "depth", old_solver.height))
+            self.last_grid_3d = (old_solver.width, old_solver.height, old_d)
+            if hasattr(old_solver, "get_preset_3d_config"):
+                self.last_preset_3d = old_solver.get_preset_3d_config()
+            old_p = old_solver.get_params()
+            old_slice_axis = str(old_p.get("slice_axis", "xy"))
+            old_slice_pos = float(old_p.get("slice_pos", 0.50))
 
-        if isinstance(new_solver, (Lbm2DSolver, StableFluids2DSolver, Panel2DSolver)):
-            new_solver.apply_preset(old_preset, reset_flow=True)
-
-        if self.has_custom_brush and new_solver.supports_brush and old_solver.supports_brush:
-            new_solver.set_obstacle(old_mask)
+        target_is_3d = new_name in ("lbm_3d", "stable_3d")
+        if target_is_3d:
+            nx, ny, nz = self.last_grid_3d
+            new_solver = create_solver(new_name, width=nx, height=ny, depth=nz)
+            if isinstance(new_solver, (Lbm3DSolver, StableFluids3DSolver)):
+                new_solver.apply_preset_3d(self.last_preset_3d, reset_flow=True)
+                if old_dim == 3:
+                    new_solver.set_params(
+                        {"slice_axis": old_slice_axis, "slice_pos": old_slice_pos}
+                    )
+            self.has_custom_brush = False
+        else:
+            w2, h2 = self.last_grid_2d
+            new_solver = create_solver(new_name, width=w2, height=h2)
+            if isinstance(new_solver, (Lbm2DSolver, StableFluids2DSolver, Panel2DSolver)):
+                new_solver.apply_preset(self.last_preset_2d, reset_flow=True)
+            if (
+                old_dim == 2
+                and old_mask_2d is not None
+                and self.has_custom_brush
+                and new_solver.supports_brush
+                and old_solver.supports_brush
+            ):
+                new_solver.set_obstacle(old_mask_2d)
 
         self.solver = new_solver
         self.substeps = new_solver.default_substeps
@@ -252,7 +296,7 @@ class SimulationSession:
         return {
             "type": "hello",
             "protocol_version": 1,
-            "stage": 4,
+            "stage": 5,
             "runtime": {
                 "arch": self.runtime.arch,
                 "device_label": self.runtime.device_label,
@@ -275,13 +319,21 @@ class SimulationSession:
 
         cd = float(metrics.get("cd", 0.0))
         cl = float(metrics.get("cl", 0.0))
+        cs = float(metrics.get("cs", 0.0))
         l_over_d = float(metrics.get("l_over_d", 0.0))
         residual = float(metrics.get("residual", 0.0))
 
-        # Exact SI aerodynamic forces per unit span [N/m]: F = q_dyn * L_ref * C_force
-        q_l = mapping.q_dyn_si * self.eng_config.length_si
-        fx_si = cd * q_l
-        fy_si = cl * q_l
+        # Exact SI aerodynamic forces:
+        # 2D [N/m]: F = q_dyn * L_ref * C_force; 3D [N]: F = q_dyn * A_ref * C_force
+        is_3d = self.solver.dimension == 3
+        q_area = (
+            mapping.q_dyn_si * max(mapping.ref_area_m2, 1e-12)
+            if is_3d
+            else mapping.q_dyn_si * self.eng_config.length_si
+        )
+        fx_si = cd * q_area
+        fy_si = cl * q_area
+        fz_si = cs * q_area
         t_s = self.solver.step_count * mapping.dt_s
 
         point: dict[str, Any] | None = None
@@ -296,9 +348,11 @@ class SimulationSession:
                 "t_s": round(t_s, 5),
                 "cd": round(cd, 4),
                 "cl": round(cl, 4),
+                "cs": round(cs, 4),
                 "l_over_d": round(l_over_d, 3),
                 "fx_si": round(fx_si, 4),
                 "fy_si": round(fy_si, 4),
+                "fz_si": round(fz_si, 4),
                 "residual": residual,
             }
             if not self.history or self.history[-1]["step"] != point["step"]:
@@ -311,9 +365,10 @@ class SimulationSession:
         if window:
             cd_avg = sum(p["cd"] for p in window) / len(window)
             cl_avg = sum(p["cl"] for p in window) / len(window)
+            cs_avg = sum(p.get("cs", 0.0) for p in window) / len(window)
             ld_avg = cl_avg / cd_avg if abs(cd_avg) > 1e-3 else 0.0
         else:
-            cd_avg, cl_avg, ld_avg = cd, cl, l_over_d
+            cd_avg, cl_avg, cs_avg, ld_avg = cd, cl, cs, l_over_d
 
         strouhal = estimate_strouhal(
             hist_list,
@@ -326,8 +381,10 @@ class SimulationSession:
             {
                 "fx_si": round(fx_si, 4),
                 "fy_si": round(fy_si, 4),
+                "fz_si": round(fz_si, 4),
                 "cd_avg": round(cd_avg, 4),
                 "cl_avg": round(cl_avg, 4),
+                "cs_avg": round(cs_avg, 4),
                 "l_over_d_avg": round(ld_avg, 3),
                 "sim_time_s": round(t_s, 4),
                 "strouhal": strouhal,
@@ -341,8 +398,10 @@ class SimulationSession:
         window = hist_list[-40:] if hist_list else []
         cd_avg = sum(p["cd"] for p in window) / len(window) if window else 0.0
         cl_avg = sum(p["cl"] for p in window) / len(window) if window else 0.0
+        cs_avg = sum(p.get("cs", 0.0) for p in window) / len(window) if window else 0.0
         fx_avg = sum(p["fx_si"] for p in window) / len(window) if window else 0.0
         fy_avg = sum(p["fy_si"] for p in window) / len(window) if window else 0.0
+        fz_avg = sum(p.get("fz_si", 0.0) for p in window) / len(window) if window else 0.0
         strouhal = estimate_strouhal(
             hist_list,
             char_length_m=self.eng_config.length_si,
@@ -350,7 +409,7 @@ class SimulationSession:
         )
         return {
             "application": "AeroLab",
-            "stage": 4,
+            "stage": 5,
             "mode": self.mode,
             "runtime": {
                 "arch": self.runtime.arch,
@@ -365,9 +424,12 @@ class SimulationSession:
                 "samples": len(hist_list),
                 "cd_avg": round(cd_avg, 4),
                 "cl_avg": round(cl_avg, 4),
+                "cs_avg": round(cs_avg, 4),
                 "l_over_d_avg": round(cl_avg / cd_avg, 3) if abs(cd_avg) > 1e-3 else 0.0,
                 "fx_si_avg_N_per_m": round(fx_avg, 4),
                 "fy_si_avg_N_per_m": round(fy_avg, 4),
+                "fz_si_avg_N": round(fz_avg, 4),
+                "force_units": self.unit_mapping.force_units,
                 "strouhal": strouhal,
                 "last_residual": hist_list[-1]["residual"] if hist_list else None,
             },
@@ -388,7 +450,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
 
     app = FastAPI(
         title="AeroLab Simulation Server",
-        version="0.4.0",
+        version="0.5.0",
         lifespan=lifespan,
     )
 
@@ -411,7 +473,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         solver: BaseSolver | None = getattr(app.state, "default_solver", None)
         return {
             "status": "ok",
-            "stage": 4,
+            "stage": 5,
             "runtime": {
                 "arch": runtime.arch,
                 "device_label": runtime.device_label,
@@ -462,26 +524,123 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             f"| L={eng['length_si']} m | Re_target={mp['re_target']} | Re_eff={mp['re_effective']}\n"
         )
         writer = csv.writer(buf)
-        writer.writerow(
-            ["step", "time_s", "fx_N_per_m", "fy_N_per_m", "cd", "cl", "l_over_d", "residual"]
-        )
-        for pt in report["history"]:
+        is_3d = int(report["solver"].get("dimension", 2)) == 3
+        if is_3d:
             writer.writerow(
                 [
-                    pt["step"],
-                    pt["t_s"],
-                    pt["fx_si"],
-                    pt["fy_si"],
-                    pt["cd"],
-                    pt["cl"],
-                    pt["l_over_d"],
-                    pt["residual"],
+                    "step",
+                    "time_s",
+                    "fx_N",
+                    "fy_N",
+                    "fz_N",
+                    "cd",
+                    "cl",
+                    "cs",
+                    "l_over_d",
+                    "residual",
                 ]
             )
+            for pt in report["history"]:
+                writer.writerow(
+                    [
+                        pt["step"],
+                        pt["t_s"],
+                        pt["fx_si"],
+                        pt["fy_si"],
+                        pt.get("fz_si", 0.0),
+                        pt["cd"],
+                        pt["cl"],
+                        pt.get("cs", 0.0),
+                        pt["l_over_d"],
+                        pt["residual"],
+                    ]
+                )
+        else:
+            writer.writerow(
+                ["step", "time_s", "fx_N_per_m", "fy_N_per_m", "cd", "cl", "l_over_d", "residual"]
+            )
+            for pt in report["history"]:
+                writer.writerow(
+                    [
+                        pt["step"],
+                        pt["t_s"],
+                        pt["fx_si"],
+                        pt["fy_si"],
+                        pt["cd"],
+                        pt["cl"],
+                        pt["l_over_d"],
+                        pt["residual"],
+                    ]
+                )
         return Response(
             content=buf.getvalue(),
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="aerolab_report.csv"'},
+        )
+
+    @app.get("/api/3d/particles")
+    async def get_3d_particles() -> Response:
+        sess = _get_export_session()
+        async with sess.lock:
+            if not isinstance(sess.solver, (Lbm3DSolver, StableFluids3DSolver)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "Active solver is 2D; switch to a 3D solver first."},
+                )
+            pts = sess.solver.get_particles()
+            grid = [sess.solver.width, sess.solver.height, sess.solver.depth]
+        return JSONResponse(
+            content={
+                "grid": grid,
+                "step": sess.solver.step_count,
+                "count": int(pts.shape[0]),
+                "particles": np.round(pts, 3).tolist(),
+            }
+        )
+
+    @app.get("/api/3d/streamlines")
+    async def get_3d_streamlines(
+        rows: int = 6,
+        cols: int = 6,
+        steps: int = 72,
+    ) -> Response:
+        sess = _get_export_session()
+        async with sess.lock:
+            if not isinstance(sess.solver, (Lbm3DSolver, StableFluids3DSolver)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "Active solver is 2D; switch to a 3D solver first."},
+                )
+            lines = sess.solver.get_streamlines(n_rows=rows, n_cols=cols, max_steps=steps)
+            grid = [sess.solver.width, sess.solver.height, sess.solver.depth]
+        return JSONResponse(
+            content={
+                "grid": grid,
+                "step": sess.solver.step_count,
+                "count": len(lines),
+                "streamlines": [np.round(line, 3).tolist() for line in lines],
+            }
+        )
+
+    @app.get("/api/3d/volume")
+    async def get_3d_volume(field: str = "speed") -> Response:
+        sess = _get_export_session()
+        async with sess.lock:
+            if not isinstance(sess.solver, (Lbm3DSolver, StableFluids3DSolver)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "Active solver is 2D; switch to a 3D solver first."},
+                )
+            vol = np.ascontiguousarray(sess.solver.get_volume_f32(field), dtype="<f4")
+            nx, ny, nz = vol.shape
+        return Response(
+            content=vol.tobytes(),
+            media_type="application/octet-stream",
+            headers={
+                "X-Grid-Shape": f"{nx},{ny},{nz}",
+                "X-Field-Name": field,
+                "Content-Disposition": f'attachment; filename="aerolab_3d_{field}.f32"',
+            },
         )
 
     @app.websocket("/ws/sim")
@@ -538,7 +697,15 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                 {
                     "type": "telemetry",
                     "step": session.solver.step_count,
-                    "grid": [session.solver.width, session.solver.height],
+                    "grid": (
+                        [
+                            session.solver.width,
+                            session.solver.height,
+                            int(getattr(session.solver, "depth", session.solver.height)),
+                        ]
+                        if session.solver.dimension == 3
+                        else [session.solver.width, session.solver.height]
+                    ),
                     "mode": session.mode,
                     "paused": session.paused,
                     "active_field": session.active_field,
@@ -584,6 +751,8 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             if "ux" in sample and "uy" in sample:
                                 sample["ux_si"] = round(float(sample["ux"]) * mp.vel_scale, 3)
                                 sample["uy_si"] = round(float(sample["uy"]) * mp.vel_scale, 3)
+                                if "uz" in sample:
+                                    sample["uz_si"] = round(float(sample["uz"]) * mp.vel_scale, 3)
                             sample["pressure_si"] = round(
                                 float(sample.get("pressure", 0.0)) * mp.pressure_scale, 2
                             )
@@ -629,11 +798,14 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             session.target_fps = max(10, min(120, int(params["target_fps"])))
                         if "substeps" in params:
                             session.substeps = max(1, min(32, int(params["substeps"])))
-                        old_radius = session.solver.get_params().get("radius_ratio")
+                        old_params = session.solver.get_params()
+                        old_radius = old_params.get("radius_ratio")
+                        old_slice = (old_params.get("slice_axis"), old_params.get("slice_index"))
                         updated = session.solver.set_params(params)
-                        if updated.get("radius_ratio") != old_radius:
+                        new_slice = (updated.get("slice_axis"), updated.get("slice_index"))
+                        if updated.get("radius_ratio") != old_radius or new_slice != old_slice:
                             session.needs_obstacle_sync = True
-                            if session.paused:
+                            if session.paused and updated.get("radius_ratio") != old_radius:
                                 session.solver.step(substeps=1)
                         session._recompute_units()
                         session.needs_single_frame = True
@@ -694,6 +866,38 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                 }
                             )
 
+                    elif msg_type == "set_preset_3d":
+                        if isinstance(session.solver, (Lbm3DSolver, StableFluids3DSolver)):
+                            cur = session.solver.get_params()
+                            raw_code = str(msg.get("naca_code", cur.get("naca_code", "2412")))
+                            _, _, _, clean_code = parse_naca4_code(raw_code)
+                            cfg3 = Preset3DConfig(
+                                preset=str(msg.get("preset_3d", cur.get("preset_3d", "sphere"))),
+                                naca_code=clean_code,
+                                pitch_deg=float(msg.get("pitch_deg", cur.get("pitch_deg", 8.0))),
+                                yaw_deg=float(msg.get("yaw_deg", cur.get("yaw_deg", 0.0))),
+                                size_ratio=float(msg.get("size_ratio", cur.get("size_ratio", 0.30))),
+                                span_ratio=float(msg.get("span_ratio", cur.get("span_ratio", 0.62))),
+                            )
+                            reset_flow = bool(msg.get("reset_flow", True))
+                            session.solver.apply_preset_3d(cfg3, reset_flow=reset_flow)
+                            session.last_preset_3d = cfg3
+                            session.history.clear()
+                            if session.mode == "engineering":
+                                session.apply_engineering_to_solver(reset_flow=False)
+                            else:
+                                session._recompute_units()
+                            session.needs_obstacle_sync = True
+                            session.needs_single_frame = True
+                            session.needs_telemetry_push = True
+                            await websocket.send_json(
+                                {
+                                    "type": "state_ack",
+                                    "state": session.build_state_payload(),
+                                    "history_cleared": True,
+                                }
+                            )
+
                     elif msg_type == "clear_obstacles":
                         if isinstance(session.solver, (Lbm2DSolver, StableFluids2DSolver)):
                             session.solver.clear_obstacles()
@@ -713,7 +917,17 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     elif msg_type == "resize":
                         width = int(msg.get("width", session.solver.width))
                         height = int(msg.get("height", session.solver.height))
-                        session.solver.resize(width, height)
+                        if isinstance(session.solver, (Lbm3DSolver, StableFluids3DSolver)):
+                            depth = int(msg.get("depth", height))
+                            session.solver.resize(width, height, depth)
+                            session.last_grid_3d = (
+                                session.solver.width,
+                                session.solver.height,
+                                session.solver.depth,
+                            )
+                        else:
+                            session.solver.resize(width, height)
+                            session.last_grid_2d = (session.solver.width, session.solver.height)
                         session.has_custom_brush = False
                         session.history.clear()
                         if session.mode == "engineering":

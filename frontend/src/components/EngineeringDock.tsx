@@ -4,6 +4,8 @@ import type { HistoryPoint, TelemetryMessage } from "../api/types";
 interface EngineeringDockProps {
   history: HistoryPoint[];
   telemetry: TelemetryMessage | null;
+  dimension?: number;
+  forceUnits?: string;
   onClearHistory: () => void;
 }
 
@@ -20,14 +22,20 @@ function formatSigned(val: number | undefined, digits = 3): string {
 export function EngineeringDock({
   history,
   telemetry,
+  dimension = 2,
+  forceUnits,
   onClearHistory,
 }: EngineeringDockProps) {
+  const is3D = dimension === 3;
+  const fUnits = forceUnits ?? (is3D ? "Н" : "Н/м");
   const m = telemetry?.metrics;
   const cdAvg = m?.cd_avg ?? m?.cd;
   const clAvg = m?.cl_avg ?? m?.cl;
+  const csAvg = m?.cs_avg ?? m?.cs;
   const ldAvg = m?.l_over_d_avg ?? m?.l_over_d;
   const fxSi = m?.fx_si;
   const fySi = m?.fy_si;
+  const fzSi = m?.fz_si;
   const strouhal = m?.strouhal;
   const residual = m?.residual;
 
@@ -112,6 +120,14 @@ export function EngineeringDock({
               {formatSigned(clAvg, 3)}
             </strong>
           </span>
+          {is3D && (
+            <span>
+              <span style={{ color: "var(--text-muted)" }}>Cs: </span>
+              <strong style={{ color: "#1f7a4c" }}>
+                {formatSigned(csAvg, 3)}
+              </strong>
+            </span>
+          )}
           <span>
             <span style={{ color: "var(--text-muted)" }}>L/D: </span>
             <strong style={{ color: "var(--text-primary)" }}>
@@ -122,15 +138,23 @@ export function EngineeringDock({
           <span>
             <span style={{ color: "var(--text-muted)" }}>Fx: </span>
             <strong style={{ color: "var(--text-primary)" }}>
-              {fxSi !== undefined ? `${fxSi.toFixed(2)} Н/м` : "—"}
+              {fxSi !== undefined ? `${fxSi.toFixed(2)} ${fUnits}` : "—"}
             </strong>
           </span>
           <span>
             <span style={{ color: "var(--text-muted)" }}>Fy: </span>
             <strong style={{ color: "var(--text-primary)" }}>
-              {fySi !== undefined ? `${formatSigned(fySi, 2)} Н/м` : "—"}
+              {fySi !== undefined ? `${formatSigned(fySi, 2)} ${fUnits}` : "—"}
             </strong>
           </span>
+          {is3D && (
+            <span>
+              <span style={{ color: "var(--text-muted)" }}>Fz: </span>
+              <strong style={{ color: "var(--text-primary)" }}>
+                {fzSi !== undefined ? `${formatSigned(fzSi, 2)} ${fUnits}` : "—"}
+              </strong>
+            </span>
+          )}
           {strouhal !== undefined && strouhal !== null && (
             <>
               <span style={{ color: "var(--border-strong)" }}>|</span>

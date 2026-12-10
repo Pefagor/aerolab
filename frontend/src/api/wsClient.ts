@@ -4,6 +4,7 @@ import type {
   ConnectionStatus,
   EngineeringConfig,
   HelloMessage,
+  Preset3DId,
   PresetId,
   ProbeData,
   SessionState,
@@ -34,6 +35,16 @@ export interface PresetUpdatePayload {
   naca_code?: string;
   aoa_deg?: number;
   size_ratio?: number;
+  reset_flow?: boolean;
+}
+
+export interface Preset3DUpdatePayload {
+  preset_3d: Preset3DId;
+  naca_code?: string;
+  pitch_deg?: number;
+  yaw_deg?: number;
+  size_ratio?: number;
+  span_ratio?: number;
   reset_flow?: boolean;
 }
 
@@ -248,6 +259,10 @@ export class SimWebSocketClient {
     this.sendJson({ type: "set_preset", ...payload });
   }
 
+  setPreset3D(payload: Preset3DUpdatePayload): void {
+    this.sendJson({ type: "set_preset_3d", ...payload });
+  }
+
   brush(
     x0: number,
     y0: number,
@@ -263,8 +278,12 @@ export class SimWebSocketClient {
     this.sendJson({ type: "clear_obstacles" });
   }
 
-  resize(width: number, height: number): void {
-    this.sendJson({ type: "resize", width, height });
+  resize(width: number, height: number, depth?: number): void {
+    this.sendJson(
+      depth !== undefined
+        ? { type: "resize", width, height, depth }
+        : { type: "resize", width, height },
+    );
   }
 
   reset(): void {

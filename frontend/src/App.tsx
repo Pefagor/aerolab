@@ -15,7 +15,11 @@ import type {
   TelemetryMessage,
   ToolMode,
 } from "./api/types";
-import { type PresetUpdatePayload, SimWebSocketClient } from "./api/wsClient";
+import {
+  type Preset3DUpdatePayload,
+  type PresetUpdatePayload,
+  SimWebSocketClient,
+} from "./api/wsClient";
 import { ControlPanel } from "./components/ControlPanel";
 import { EngineeringDock } from "./components/EngineeringDock";
 import { StatusBar } from "./components/StatusBar";
@@ -320,6 +324,23 @@ export function App() {
     clientRef.current?.setPreset(payload);
   }, []);
 
+  const handleSelectPreset3D = useCallback((payload: Preset3DUpdatePayload) => {
+    setSessionState((prev) => ({
+      ...prev,
+      params: {
+        ...prev.params,
+        preset_3d: payload.preset_3d,
+        ...(payload.naca_code !== undefined ? { naca_code: payload.naca_code } : {}),
+        ...(payload.pitch_deg !== undefined ? { pitch_deg: payload.pitch_deg } : {}),
+        ...(payload.yaw_deg !== undefined ? { yaw_deg: payload.yaw_deg } : {}),
+        ...(payload.size_ratio !== undefined ? { size_ratio: payload.size_ratio } : {}),
+        ...(payload.span_ratio !== undefined ? { span_ratio: payload.span_ratio } : {}),
+      },
+    }));
+    setHistory([]);
+    clientRef.current?.setPreset3D(payload);
+  }, []);
+
   const handleBrushStroke = useCallback(
     (
       x0: number,
@@ -360,10 +381,13 @@ export function App() {
     link.click();
   }, [solver?.name, sessionState.active_field, telemetry?.step]);
 
-  const handleResize = useCallback((width: number, height: number) => {
-    setHistory([]);
-    clientRef.current?.resize(width, height);
-  }, []);
+  const handleResize = useCallback(
+    (width: number, height: number, depth?: number) => {
+      setHistory([]);
+      clientRef.current?.resize(width, height, depth);
+    },
+    [],
+  );
 
   const handleParamChange = useCallback(
     (patch: Record<string, number | boolean | string>) => {
@@ -433,6 +457,14 @@ export function App() {
             canvasExportRef={canvasExportRef}
             paintTriggerRef={paintTriggerRef}
             hasFrame={hasFrame}
+            dimension={solver?.dimension ?? 2}
+            sliceAxis={sessionState.params.slice_axis ?? "xy"}
+            sliceIndex={
+              typeof sessionState.params.slice_index === "number"
+                ? sessionState.params.slice_index
+                : telemetry?.metrics?.slice_index
+            }
+            grid3d={solver?.grid_3d}
             mode={mode}
             unitMapping={engineering?.mapping}
             colormapId={colormapId}
@@ -451,6 +483,8 @@ export function App() {
             <EngineeringDock
               history={history}
               telemetry={telemetry}
+              dimension={solver?.dimension ?? 2}
+              forceUnits={engineering?.mapping.force_units}
               onClearHistory={handleClearHistory}
             />
           )}
@@ -471,6 +505,7 @@ export function App() {
           onSelectField={handleSelectField}
           onSelectColormap={setColormapId}
           onSelectPreset={handleSelectPreset}
+          onSelectPreset3D={handleSelectPreset3D}
           onUpdateEngineering={handleUpdateEngineering}
           onResize={handleResize}
           onParamChange={handleParamChange}

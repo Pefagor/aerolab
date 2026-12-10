@@ -103,7 +103,8 @@ def test_ws_live_solver_switching_preserves_airfoil() -> None:
         with client.websocket_connect("/ws/sim") as ws:
             hello = ws.receive_json()
             assert hello["type"] == "hello"
-            assert len(hello["available_solvers"]) == 4
+            solvers_2d = [s for s in hello["available_solvers"] if s["dimension"] == 2]
+            assert len(solvers_2d) == 4
 
             # Set NACA 2412 at 8 deg, pause, then cycle through all 3 other solvers
             ws.send_json({"type": "set_params", "params": {"paused": True}})
