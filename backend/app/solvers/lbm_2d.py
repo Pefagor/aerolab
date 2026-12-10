@@ -1,0 +1,822 @@
+"""2D Lattice Boltzmann Method (D2Q9 BGK) solver accelerated on Taichi GPU.
+
+NOTE: Do NOT add `from __future__ import annotations` to this file — Taichi
+inspects live type objects in `@ti.kernel` / `@ti.func` annotations.
+"""
+
+import math
+import time
+from typing import Any
+
+import numpy as np
+import taichi as ti
+
+from app.geometry.shapes_2d import PresetConfig, apply_brush_stroke, build_preset_mask
+from app.protocol import FIELD_IDS
+from app.runtime import init_taichi
+from app.solvers.base import BaseSolver, FieldData, FieldSpec
+
+# D2Q9 discrete velocity set (right-handed Cartesian: +x right, +y up)
+_CX = (0, 1, 0, -1, 0, 1, -1, -1, 1)
+_CY = (0, 0, 1, 0, -1, 1, 1, -1, -1)
+_W = (
+    4.0 / 9.0,
+    1.0 / 9.0,
+    1.0 / 9.0,
+    1.0 / 9.0,
+    1.0 / 9.0,
+    1.0 / 36.0,
+    1.0 / 36.0,
+    1.0 / 36.0,
+    1.0 / 36.0,
+)
+_OPP = (0, 3, 4, 1, 2, 7, 8, 5, 6)
+_REFL_Y = (0, 1, 4, 3, 2, 8, 7, 6, 5)
+
+
+@ti.func
+def _feq_scalar(w: ti.f32, cx: ti.f32, cy: ti.f32, rho: ti.f32, ux: ti.f32, uy: ti.f32) -> ti.f32:
+    cu = cx * ux + cy * uy
+    u2 = ux * ux + uy * uy
+    return w * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * u2)
+
+
+@ti.kernel
+def _init_lbm_kernel(
+    f_a: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    f_b: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    rho_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    smoke_a: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    smoke_b: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    nx: ti.i32,
+    ny: ti.i32,
+    u_in: ti.f32,
+):
+    for i, j in rho_buf:
+        if obstacle_buf[i, j] != 0:
+            rho_buf[i, j] = 1.0
+            ux_buf[i, j] = 0.0
+            uy_buf[i, j] = 0.0
+            smoke_a[i, j] = 0.0
+            smoke_b[i, j] = 0.0
+            for q in ti.static(range(9)):
+                val = _feq_scalar(_W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, 0.0, 0.0)
+                f_a[q, i, j] = val
+                f_b[q, i, j] = val
+        else:
+            # Tiny asymmetric seed speeds up natural Kármán vortex shedding behind symmetric bodies
+            uy_seed = 0.002 * u_in * ti.sin(6.2831853 * ti.cast(i, ti.f32) / ti.cast(nx, ti.f32))
+            if i == 0 or j == 0 or j == ny - 1:
+                uy_seed = 0.0
+            rho_buf[i, j] = 1.0
+            ux_buf[i, j] = u_in
+            uy_buf[i, j] = uy_seed
+            smoke_a[i, j] = 0.0
+            smoke_b[i, j] = 0.0
+            for q in ti.static(range(9)):
+                val = _feq_scalar(
+                    _W[q],
+                    ti.cast(_CX[q], ti.f32),
+                    ti.cast(_CY[q], ti.f32),
+                    1.0,
+                    u_in,
+                    uy_seed,
+                )
+                f_a[q, i, j] = val
+                f_b[q, i, j] = val
+
+
+@ti.kernel
+def _reconcile_obstacle_kernel(
+    f_cur: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    f_alt: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    rho_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    smoke_cur: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    smoke_alt: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    old_obs: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    new_obs: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    nx: ti.i32,
+    ny: ti.i32,
+):
+    """Smoothly reconcile cells whose solid/fluid state changed via brush or preset edit."""
+    for i, j in rho_buf:
+        was_solid = old_obs[i, j] != 0
+        is_solid = new_obs[i, j] != 0
+        if is_solid and not was_solid:
+            rho_buf[i, j] = 1.0
+            ux_buf[i, j] = 0.0
+            uy_buf[i, j] = 0.0
+            smoke_cur[i, j] = 0.0
+            smoke_alt[i, j] = 0.0
+            for q in ti.static(range(9)):
+                eq0 = _feq_scalar(_W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, 0.0, 0.0)
+                f_cur[q, i, j] = eq0
+                f_alt[q, i, j] = eq0
+        elif was_solid and not is_solid:
+            # Initialize newly revealed fluid cell from neighboring fluid equilibrium
+            rho_sum = 0.0
+            ux_sum = 0.0
+            uy_sum = 0.0
+            s_sum = 0.0
+            cnt = 0.0
+            for di in ti.static((-1, 0, 1)):
+                for dj in ti.static((-1, 0, 1)):
+                    ni = i + di
+                    nj = j + dj
+                    if 0 <= ni < nx and 0 <= nj < ny:
+                        if old_obs[ni, nj] == 0 and new_obs[ni, nj] == 0:
+                            rho_sum += rho_buf[ni, nj]
+                            ux_sum += ux_buf[ni, nj]
+                            uy_sum += uy_buf[ni, nj]
+                            s_sum += smoke_cur[ni, nj]
+                            cnt += 1.0
+            r_init = 1.0
+            ux_init = 0.0
+            uy_init = 0.0
+            s_init = 0.0
+            if cnt > 0.5:
+                r_init = ti.min(1.15, ti.max(0.85, rho_sum / cnt))
+                ux_init = ti.min(0.18, ti.max(-0.18, ux_sum / cnt))
+                uy_init = ti.min(0.18, ti.max(-0.18, uy_sum / cnt))
+                s_init = s_sum / cnt
+            rho_buf[i, j] = r_init
+            ux_buf[i, j] = ux_init
+            uy_buf[i, j] = uy_init
+            smoke_cur[i, j] = s_init
+            smoke_alt[i, j] = s_init
+            for q in ti.static(range(9)):
+                eq = _feq_scalar(
+                    _W[q],
+                    ti.cast(_CX[q], ti.f32),
+                    ti.cast(_CY[q], ti.f32),
+                    r_init,
+                    ux_init,
+                    uy_init,
+                )
+                f_cur[q, i, j] = eq
+                f_alt[q, i, j] = eq
+
+
+@ti.kernel
+def _lbm_d2q9_step_kernel(
+    f_src: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    f_dst: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    rho_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    nx: ti.i32,
+    ny: ti.i32,
+    omega_bgk: ti.f32,
+    u_in: ti.f32,
+):
+    """Fused pull-streaming + bounce-back + free-slip walls + Zou-He inlet/outlet + BGK collide."""
+    for i, j in rho_buf:
+        if obstacle_buf[i, j] != 0:
+            rho_buf[i, j] = 1.0
+            ux_buf[i, j] = 0.0
+            uy_buf[i, j] = 0.0
+            continue
+
+        # 1. Pull-stream from neighbors with obstacle bounce-back & top/bottom free-slip
+        loc = ti.Vector([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        for q in ti.static(range(9)):
+            si = i - _CX[q]
+            sj = j - _CY[q]
+
+            if sj < 0 or sj >= ny:
+                # Top / bottom free-slip specular reflection
+                rq = _REFL_Y[q]
+                if 0 <= si < nx:
+                    if obstacle_buf[si, j] != 0:
+                        loc[q] = f_src[_OPP[q], i, j]
+                    else:
+                        loc[q] = f_src[rq, si, j]
+                else:
+                    loc[q] = f_src[rq, i, j]
+            elif si < 0 or si >= nx:
+                # Inlet / outlet missing incoming populations (overwritten by Zou-He below)
+                loc[q] = f_src[q, i, j]
+            else:
+                if obstacle_buf[si, sj] != 0:
+                    # Half-way bounce-back on solid obstacle surface
+                    loc[q] = f_src[_OPP[q], i, j]
+                else:
+                    loc[q] = f_src[q, si, sj]
+
+        # 2. Boundary conditions on left inlet (i == 0) and right outlet (i == nx - 1)
+        if i == 0:
+            if j == 0 or j == ny - 1:
+                for q in ti.static(range(9)):
+                    loc[q] = _feq_scalar(
+                        _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, u_in, 0.0
+                    )
+            else:
+                # Exact Zou-He velocity inlet: ux = u_in, uy = 0
+                rho_in = (loc[0] + loc[2] + loc[4] + 2.0 * (loc[3] + loc[6] + loc[7])) / (
+                    1.0 - u_in
+                )
+                rho_in = ti.min(1.25, ti.max(0.75, rho_in))
+                rux = rho_in * u_in
+                loc[1] = loc[3] + (2.0 / 3.0) * rux
+                loc[5] = loc[7] - 0.5 * (loc[2] - loc[4]) + (1.0 / 6.0) * rux
+                loc[8] = loc[6] + 0.5 * (loc[2] - loc[4]) + (1.0 / 6.0) * rux
+        elif i == nx - 1:
+            if j == 0 or j == ny - 1:
+                u_edge = ti.min(0.24, ti.max(-0.05, ux_buf[nx - 2, j]))
+                for q in ti.static(range(9)):
+                    loc[q] = _feq_scalar(
+                        _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, u_edge, 0.0
+                    )
+            else:
+                # Exact Zou-He open pressure outlet: rho = 1.0, uy extrapolated from nx - 2
+                uy_out = ti.min(0.20, ti.max(-0.20, uy_buf[nx - 2, j]))
+                ux_out = -1.0 + (loc[0] + loc[2] + loc[4] + 2.0 * (loc[1] + loc[5] + loc[8]))
+                ux_out = ti.min(0.26, ti.max(-0.10, ux_out))
+                loc[3] = loc[1] - (2.0 / 3.0) * ux_out
+                loc[6] = loc[8] - 0.5 * (loc[2] - loc[4]) - (1.0 / 6.0) * ux_out + 0.5 * uy_out
+                loc[7] = loc[5] + 0.5 * (loc[2] - loc[4]) - (1.0 / 6.0) * ux_out - 0.5 * uy_out
+
+        # 3. Macroscopic density and velocity
+        rho = (
+            loc[0]
+            + loc[1]
+            + loc[2]
+            + loc[3]
+            + loc[4]
+            + loc[5]
+            + loc[6]
+            + loc[7]
+            + loc[8]
+        )
+        rho_safe = ti.min(1.5, ti.max(0.5, rho))
+        inv_rho = 1.0 / rho_safe
+        ux = ((loc[1] + loc[5] + loc[8]) - (loc[3] + loc[6] + loc[7])) * inv_rho
+        uy = ((loc[2] + loc[5] + loc[6]) - (loc[4] + loc[7] + loc[8])) * inv_rho
+
+        # Low-Mach numerical stability guard for aggressive interactive sandbox edits
+        speed2 = ux * ux + uy * uy
+        max_u = 0.28
+        if speed2 > max_u * max_u:
+            scale = max_u / ti.sqrt(speed2)
+            ux *= scale
+            uy *= scale
+
+        rho_buf[i, j] = rho_safe
+        ux_buf[i, j] = ux
+        uy_buf[i, j] = uy
+
+        # 4. BGK collision (with subtle 4-cell sponge near right outlet to damp acoustic reflections)
+        eff_omega = omega_bgk
+        if i >= nx - 5:
+            sponge = ti.cast(i - (nx - 6), ti.f32) / 5.0
+            eff_omega = omega_bgk * (1.0 - 0.35 * sponge) + 1.0 * (0.35 * sponge)
+
+        for q in ti.static(range(9)):
+            feq = _feq_scalar(
+                _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), rho_safe, ux, uy
+            )
+            f_dst[q, i, j] = loc[q] + eff_omega * (feq - loc[q])
+
+
+@ti.kernel
+def _advect_smoke_kernel(
+    smoke_src: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    smoke_dst: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    nx: ti.i32,
+    ny: ti.i32,
+    smoke_lines: ti.i32,
+    dt_scale: ti.f32,
+):
+    """Semi-Lagrangian advection of wind-tunnel smoke rake dye."""
+    for i, j in smoke_dst:
+        if obstacle_buf[i, j] != 0:
+            smoke_dst[i, j] = 0.0
+            continue
+
+        # Inject crisp horizontal smoke rake ribbons at inlet
+        if i <= 2:
+            y_frac = (ti.cast(j, ti.f32) + 0.5) / ti.cast(ny, ti.f32)
+            # Map [0.08, 0.92] across `smoke_lines` emitters
+            s_val = 0.0
+            if smoke_lines <= 1:
+                s_val = ti.exp(-((y_frac - 0.5) / 0.12) ** 2)
+            else:
+                span = 0.84
+                pos = (y_frac - 0.08) / span * ti.cast(smoke_lines - 1, ti.f32)
+                nearest = ti.round(pos)
+                if 0.0 <= nearest <= ti.cast(smoke_lines - 1, ti.f32):
+                    dist = ti.abs(pos - nearest)
+                    s_val = ti.exp(-((dist / 0.22) ** 2))
+            smoke_dst[i, j] = s_val
+            continue
+
+        # Backtrace along LBM velocity field
+        bx = ti.cast(i, ti.f32) - ux_buf[i, j] * dt_scale
+        by = ti.cast(j, ti.f32) - uy_buf[i, j] * dt_scale
+        bx = ti.min(ti.cast(nx - 2, ti.f32), ti.max(0.0, bx))
+        by = ti.min(ti.cast(ny - 2, ti.f32), ti.max(0.0, by))
+
+        i0 = ti.cast(ti.floor(bx), ti.i32)
+        j0 = ti.cast(ti.floor(by), ti.i32)
+        fx = bx - ti.cast(i0, ti.f32)
+        fy = by - ti.cast(j0, ti.f32)
+
+        # Bilinear sample (zero weight on solid corners prevents dye leaking through walls)
+        v00 = smoke_src[i0, j0] if obstacle_buf[i0, j0] == 0 else 0.0
+        v10 = smoke_src[i0 + 1, j0] if obstacle_buf[i0 + 1, j0] == 0 else 0.0
+        v01 = smoke_src[i0, j0 + 1] if obstacle_buf[i0, j0 + 1] == 0 else 0.0
+        v11 = smoke_src[i0 + 1, j0 + 1] if obstacle_buf[i0 + 1, j0 + 1] == 0 else 0.0
+
+        val = (
+            (1.0 - fx) * (1.0 - fy) * v00
+            + fx * (1.0 - fy) * v10
+            + (1.0 - fx) * fy * v01
+            + fx * fy * v11
+        )
+        smoke_dst[i, j] = val * 0.9994
+
+
+@ti.kernel
+def _extract_field_kernel(
+    rho_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    smoke_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    out_f32: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    out_q: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    nx: ti.i32,
+    ny: ti.i32,
+    field_id: ti.i32,
+    min_val: ti.f32,
+    inv_span: ti.f32,
+):
+    """Compute requested scalar field in display orientation (row = ny-1-j, col = i) and quantize."""
+    for row, col in out_f32:
+        i = col
+        j = ny - 1 - row
+        val = 0.0
+
+        if obstacle_buf[i, j] == 0:
+            if field_id == 0:
+                # Velocity magnitude |V|
+                ux = ux_buf[i, j]
+                uy = uy_buf[i, j]
+                val = ti.sqrt(ux * ux + uy * uy)
+            elif field_id == 1:
+                # Vorticity curl: dv/dx - du/dy via central differences
+                if 0 < i < nx - 1 and 0 < j < ny - 1:
+                    if (
+                        obstacle_buf[i + 1, j] == 0
+                        and obstacle_buf[i - 1, j] == 0
+                        and obstacle_buf[i, j + 1] == 0
+                        and obstacle_buf[i, j - 1] == 0
+                    ):
+                        dv_dx = 0.5 * (uy_buf[i + 1, j] - uy_buf[i - 1, j])
+                        du_dy = 0.5 * (ux_buf[i, j + 1] - ux_buf[i, j - 1])
+                        val = dv_dx - du_dy
+            elif field_id == 2:
+                # Pressure perturbation delta_p = c_s^2 * (rho - 1.0)
+                val = (rho_buf[i, j] - 1.0) / 3.0
+            else:
+                # Passive smoke concentration
+                val = smoke_buf[i, j]
+
+        out_f32[row, col] = val
+        norm = (val - min_val) * inv_span
+        clamped = ti.min(1.0, ti.max(0.0, norm))
+        out_q[row, col] = ti.cast(clamped * 255.0 + 0.5, ti.i32)
+
+
+@ti.kernel
+def _compute_max_speed_kernel(
+    ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    out_max: ti.types.ndarray(dtype=ti.f32, ndim=1),
+):
+    out_max[0] = 0.0
+    for i, j in ux_buf:
+        if obstacle_buf[i, j] == 0:
+            s = ti.sqrt(ux_buf[i, j] * ux_buf[i, j] + uy_buf[i, j] * uy_buf[i, j])
+            ti.atomic_max(out_max[0], s)
+
+
+class Lbm2DSolver(BaseSolver):
+    """2D Lattice Boltzmann (D2Q9 BGK) wind-tunnel solver on Taichi GPU."""
+
+    name = "lbm_2d"
+    label = "2D LBM (D2Q9 BGK)"
+    description = (
+        "Метод решёточных уравнений Больцмана D2Q9 (BGK) на GPU: вход Zou–He, "
+        "открытый выход, bounce-back на препятствиях и пассивный перенос дыма."
+    )
+    dimension = 2
+    supported_fields = (
+        FieldSpec(
+            name="vorticity",
+            field_id=FIELD_IDS["vorticity"],
+            label="Завихрённость",
+            units="1/ts",
+            default_colormap="rdbu",
+            diverging=True,
+        ),
+        FieldSpec(
+            name="speed",
+            field_id=FIELD_IDS["speed"],
+            label="Скорость |V|",
+            units="lu/ts",
+            default_colormap="turbo",
+            diverging=False,
+        ),
+        FieldSpec(
+            name="pressure",
+            field_id=FIELD_IDS["pressure"],
+            label="Давление Δp",
+            units="lu",
+            default_colormap="rdbu",
+            diverging=True,
+        ),
+        FieldSpec(
+            name="smoke",
+            field_id=FIELD_IDS["smoke"],
+            label="Дым (струи)",
+            units="конц.",
+            default_colormap="smoke",
+            diverging=False,
+        ),
+    )
+
+    def __init__(self, width: int = 384, height: int = 192) -> None:
+        init_taichi()
+        super().__init__(width=width, height=height)
+
+        # Physical lattice parameters (default gives Re ~ 160 behind cylinder -> crisp Kármán street)
+        self._u_inlet: float = 0.085
+        self._viscosity: float = 0.020
+        self._smoke_lines: int = 9
+
+        self._preset_cfg = PresetConfig(
+            preset="cylinder",
+            naca_code="2412",
+            aoa_deg=0.0,
+            size_ratio=0.22,
+            center_x_ratio=0.26,
+            center_y_ratio=0.50,
+        )
+        self._char_length: float = 0.22 * height
+        self._solid_cells: int = 0
+
+        # Ping-pong indices
+        self._f_idx: int = 0
+        self._smoke_idx: int = 0
+
+        # GPU buffers
+        self._f_bufs: list[Any] = []
+        self._smoke_bufs: list[Any] = []
+        self._rho_nd: Any = None
+        self._ux_nd: Any = None
+        self._uy_nd: Any = None
+        self._obs_nd: Any = None
+        self._obs_prev_nd: Any = None
+        self._out_f32_nd: Any = None
+        self._out_q_nd: Any = None
+        self._max_speed_nd: Any = None
+
+        self._obstacle_np: np.ndarray = np.zeros((height, width), dtype=np.uint8)
+        self._allocate_buffers(width, height)
+        self.apply_preset(self._preset_cfg, reset_flow=True)
+
+    def _allocate_buffers(self, width: int, height: int) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        nx, ny = self.width, self.height
+
+        self._f_bufs = [
+            ti.ndarray(dtype=ti.f32, shape=(9, nx, ny)),
+            ti.ndarray(dtype=ti.f32, shape=(9, nx, ny)),
+        ]
+        self._smoke_bufs = [
+            ti.ndarray(dtype=ti.f32, shape=(nx, ny)),
+            ti.ndarray(dtype=ti.f32, shape=(nx, ny)),
+        ]
+        self._rho_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
+        self._ux_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
+        self._uy_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
+        self._obs_nd = ti.ndarray(dtype=ti.i32, shape=(nx, ny))
+        self._obs_prev_nd = ti.ndarray(dtype=ti.i32, shape=(nx, ny))
+
+        # Display-oriented (height, width) export buffers
+        self._out_f32_nd = ti.ndarray(dtype=ti.f32, shape=(ny, nx))
+        self._out_q_nd = ti.ndarray(dtype=ti.i32, shape=(ny, nx))
+        self._max_speed_nd = ti.ndarray(dtype=ti.f32, shape=(1,))
+
+        self._f_idx = 0
+        self._smoke_idx = 0
+
+    def _upload_obstacle_mask(self, mask: np.ndarray, *, reconcile: bool) -> None:
+        """Upload display-oriented (height, width) mask into physics-oriented (nx, ny) GPU buffer."""
+        clean = (np.asarray(mask, dtype=np.uint8) > 0).astype(np.uint8)
+        # Keep inlet/outlet/wall margins strictly fluid
+        clean[:, :4] = 0
+        clean[:, -4:] = 0
+        clean[:2, :] = 0
+        clean[-2:, :] = 0
+
+        prev_phys = np.ascontiguousarray(np.flipud(self._obstacle_np).T, dtype=np.int32)
+        new_phys = np.ascontiguousarray(np.flipud(clean).T, dtype=np.int32)
+
+        self._obstacle_np = clean
+        self._solid_cells = int(clean.sum())
+
+        if reconcile:
+            self._obs_prev_nd.from_numpy(prev_phys)
+            self._obs_nd.from_numpy(new_phys)
+            _reconcile_obstacle_kernel(
+                self._f_bufs[self._f_idx],
+                self._f_bufs[1 - self._f_idx],
+                self._rho_nd,
+                self._ux_nd,
+                self._uy_nd,
+                self._smoke_bufs[self._smoke_idx],
+                self._smoke_bufs[1 - self._smoke_idx],
+                self._obs_prev_nd,
+                self._obs_nd,
+                self.width,
+                self.height,
+            )
+            ti.sync()
+        else:
+            self._obs_nd.from_numpy(new_phys)
+
+    def _init_flow_fields(self) -> None:
+        self.step_count = 0
+        self._f_idx = 0
+        self._smoke_idx = 0
+        _init_lbm_kernel(
+            self._f_bufs[0],
+            self._f_bufs[1],
+            self._rho_nd,
+            self._ux_nd,
+            self._uy_nd,
+            self._smoke_bufs[0],
+            self._smoke_bufs[1],
+            self._obs_nd,
+            self.width,
+            self.height,
+            self._u_inlet,
+        )
+        ti.sync()
+
+    def apply_preset(self, config: PresetConfig, *, reset_flow: bool = False) -> None:
+        """Apply a geometric preset (cylinder, NACA airfoil, square, wedge, empty)."""
+        self._preset_cfg = config
+        mask, char_len = build_preset_mask(self.width, self.height, config)
+        self._char_length = char_len
+        if reset_flow:
+            self._upload_obstacle_mask(mask, reconcile=False)
+            self._init_flow_fields()
+        else:
+            self._upload_obstacle_mask(mask, reconcile=True)
+
+    def paint_stroke(
+        self,
+        *,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        radius: float,
+        erase: bool = False,
+    ) -> np.ndarray:
+        """Interactively paint or erase a capsule stroke on the obstacle mask."""
+        updated = self._obstacle_np.copy()
+        apply_brush_stroke(updated, x0=x0, y0=y0, x1=x1, y1=y1, radius=radius, erase=erase)
+        self._upload_obstacle_mask(updated, reconcile=True)
+        # Re-estimate characteristic vertical span from solid cells if present
+        if self._solid_cells > 0:
+            ys = np.where(self._obstacle_np.any(axis=1))[0]
+            if len(ys) > 0:
+                self._char_length = max(8.0, float(ys[-1] - ys[0] + 1))
+        return self._obstacle_np
+
+    def clear_obstacles(self) -> None:
+        self._preset_cfg = PresetConfig(
+            preset="empty",
+            naca_code=self._preset_cfg.naca_code,
+            aoa_deg=self._preset_cfg.aoa_deg,
+            size_ratio=self._preset_cfg.size_ratio,
+        )
+        empty = np.zeros((self.height, self.width), dtype=np.uint8)
+        self._upload_obstacle_mask(empty, reconcile=True)
+
+    def reset(self) -> None:
+        self._init_flow_fields()
+
+    def resize(self, width: int, height: int) -> None:
+        width = max(64, min(1024, int(width)))
+        height = max(32, min(512, int(height)))
+        if width == self.width and height == self.height:
+            return
+        self._obstacle_np = np.zeros((height, width), dtype=np.uint8)
+        self._allocate_buffers(width, height)
+        self.apply_preset(self._preset_cfg, reset_flow=True)
+
+    def set_obstacle(self, mask: np.ndarray) -> None:
+        arr = np.asarray(mask, dtype=np.uint8)
+        if arr.shape != (self.height, self.width):
+            raise ValueError(
+                f"Obstacle mask shape {arr.shape} does not match ({self.height}, {self.width})"
+            )
+        self._upload_obstacle_mask(arr, reconcile=True)
+
+    def get_obstacle_mask(self) -> np.ndarray:
+        return self._obstacle_np
+
+    @property
+    def tau(self) -> float:
+        return 3.0 * self._viscosity + 0.5
+
+    def set_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "u_inlet" in params:
+            self._u_inlet = float(np.clip(float(params["u_inlet"]), 0.015, 0.14))
+        if "viscosity" in params:
+            # Keep tau >= 0.515 so pure BGK remains stable in sandbox mode
+            self._viscosity = float(np.clip(float(params["viscosity"]), 0.005, 0.08))
+        if "smoke_lines" in params:
+            self._smoke_lines = int(np.clip(int(params["smoke_lines"]), 1, 19))
+        return self.get_params()
+
+    def get_params(self) -> dict[str, Any]:
+        return {
+            "u_inlet": round(self._u_inlet, 4),
+            "viscosity": round(self._viscosity, 4),
+            "smoke_lines": self._smoke_lines,
+            "preset": self._preset_cfg.preset,
+            "naca_code": self._preset_cfg.naca_code,
+            "aoa_deg": round(self._preset_cfg.aoa_deg, 1),
+            "size_ratio": round(self._preset_cfg.size_ratio, 3),
+        }
+
+    def step(self, substeps: int = 8) -> float:
+        substeps = max(1, min(40, int(substeps)))
+        omega_bgk = 1.0 / self.tau
+
+        t0 = time.perf_counter()
+        for _ in range(substeps):
+            src = self._f_bufs[self._f_idx]
+            dst = self._f_bufs[1 - self._f_idx]
+            _lbm_d2q9_step_kernel(
+                src,
+                dst,
+                self._rho_nd,
+                self._ux_nd,
+                self._uy_nd,
+                self._obs_nd,
+                self.width,
+                self.height,
+                omega_bgk,
+                self._u_inlet,
+            )
+            self._f_idx = 1 - self._f_idx
+            self.step_count += 1
+
+        # Advect passive wind-tunnel smoke dye once per batch (dt_scale = substeps) or sub-stepped
+        # Sub-stepping smoke every 2 LBM steps keeps advection strictly Courant-safe (u*dt < 0.3)
+        smoke_iters = max(1, (substeps + 1) // 2)
+        dt_smoke = float(substeps) / float(smoke_iters)
+        for _ in range(smoke_iters):
+            s_src = self._smoke_bufs[self._smoke_idx]
+            s_dst = self._smoke_bufs[1 - self._smoke_idx]
+            _advect_smoke_kernel(
+                s_src,
+                s_dst,
+                self._ux_nd,
+                self._uy_nd,
+                self._obs_nd,
+                self.width,
+                self.height,
+                self._smoke_lines,
+                dt_smoke,
+            )
+            self._smoke_idx = 1 - self._smoke_idx
+
+        ti.sync()
+        return (time.perf_counter() - t0) * 1000.0
+
+    def _field_spec_and_bounds(self, field_name: str) -> tuple[FieldSpec, float, float]:
+        u = max(0.02, self._u_inlet)
+        if field_name == "vorticity":
+            spec = self.supported_fields[0]
+            vmax = max(0.008, 0.26 * u)
+            return spec, -vmax, vmax
+        if field_name == "pressure":
+            spec = self.supported_fields[2]
+            pmax = max(0.002, 1.35 * u * u)
+            return spec, -pmax, pmax
+        if field_name == "smoke":
+            spec = self.supported_fields[3]
+            return spec, 0.0, 1.0
+
+        spec = self.supported_fields[1]
+        return spec, 0.0, max(0.04, 1.75 * u)
+
+    def get_field(self, field_name: str, *, as_float32: bool = False) -> FieldData:
+        spec, min_val, max_val = self._field_spec_and_bounds(field_name)
+        inv_span = 1.0 / max(max_val - min_val, 1e-7)
+        _extract_field_kernel(
+            self._rho_nd,
+            self._ux_nd,
+            self._uy_nd,
+            self._smoke_bufs[self._smoke_idx],
+            self._obs_nd,
+            self._out_f32_nd,
+            self._out_q_nd,
+            self.width,
+            self.height,
+            spec.field_id,
+            min_val,
+            inv_span,
+        )
+        ti.sync()
+        if as_float32:
+            arr_f32 = self._out_f32_nd.to_numpy().astype(np.float32, copy=False)
+            return FieldData(
+                field_name=spec.name,
+                field_id=spec.field_id,
+                units=spec.units,
+                min_val=min_val,
+                max_val=max_val,
+                data_f32=arr_f32,
+            )
+
+        arr_u8 = self._out_q_nd.to_numpy().astype(np.uint8)
+        return FieldData(
+            field_name=spec.name,
+            field_id=spec.field_id,
+            units=spec.units,
+            min_val=min_val,
+            max_val=max_val,
+            data_u8=arr_u8,
+        )
+
+    def get_metrics(self) -> dict[str, Any]:
+        _compute_max_speed_kernel(self._ux_nd, self._uy_nd, self._obs_nd, self._max_speed_nd)
+        ti.sync()
+        max_u = float(self._max_speed_nd[0])
+        if not math.isfinite(max_u):
+            max_u = 0.0
+        reynolds = (self._u_inlet * self._char_length) / max(self._viscosity, 1e-6)
+        mach_lattice = self._u_inlet * math.sqrt(3.0)
+        return {
+            "reynolds": round(reynolds, 1),
+            "tau": round(self.tau, 4),
+            "mach_lattice": round(mach_lattice, 3),
+            "max_speed": round(max_u, 4),
+            "solid_cells": self._solid_cells,
+            "char_length": round(self._char_length, 1),
+            "cells": self.width * self.height,
+        }
+
+    def probe(self, x: int, y: int) -> dict[str, Any]:
+        col = int(np.clip(x, 0, self.width - 1))
+        row = int(np.clip(y, 0, self.height - 1))
+        j = self.height - 1 - row
+        is_solid = bool(self._obstacle_np[row, col])
+
+        ux = float(self._ux_nd[col, j])
+        uy = float(self._uy_nd[col, j])
+        rho = float(self._rho_nd[col, j])
+        smoke = float(self._smoke_bufs[self._smoke_idx][col, j])
+        speed = math.sqrt(ux * ux + uy * uy)
+        pressure = (rho - 1.0) / 3.0
+
+        vort = 0.0
+        if not is_solid and 0 < col < self.width - 1 and 0 < j < self.height - 1:
+            vort = 0.5 * (
+                float(self._uy_nd[col + 1, j]) - float(self._uy_nd[col - 1, j])
+            ) - 0.5 * (
+                float(self._ux_nd[col, j + 1]) - float(self._ux_nd[col, j - 1])
+            )
+
+        return {
+            "x": col,
+            "y": row,
+            "phys_y": j,
+            "is_solid": is_solid,
+            "ux": round(ux, 4),
+            "uy": round(uy, 4),
+            "speed": round(speed, 4),
+            "vorticity": round(vort, 5),
+            "pressure": round(pressure, 5),
+            "smoke": round(smoke, 3),
+        }

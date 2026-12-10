@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import type { BinaryFrame, ColormapId, FieldSpec, ProbeData } from "../api/types";
+import type {
+  BinaryFrame,
+  ColormapId,
+  FieldSpec,
+  ProbeData,
+  ToolMode,
+} from "../api/types";
 import { COLORMAPS, renderScalarFieldToRgba } from "./colormaps";
 
 interface CanvasViewportProps {
@@ -11,6 +17,16 @@ interface CanvasViewportProps {
   showObstacle: boolean;
   fieldSpec: FieldSpec | undefined;
   probeData: ProbeData | null;
+  toolMode: ToolMode;
+  brushRadius: number;
+  onBrushStroke: (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    radius: number,
+    erase: boolean,
+  ) => void;
   onProbeRequest: (x: number, y: number) => void;
   onProbeLeave: () => void;
 }
@@ -19,7 +35,10 @@ function formatTick(value: number): string {
   const abs = Math.abs(value);
   if (abs >= 100) return value.toFixed(0);
   if (abs >= 10) return value.toFixed(1);
-  return value.toFixed(2);
+  if (abs >= 1) return value.toFixed(2);
+  if (abs >= 0.01) return value.toFixed(3);
+  if (abs === 0) return "0.00";
+  return value.toFixed(4);
 }
 
 export function CanvasViewport({
@@ -31,6 +50,9 @@ export function CanvasViewport({
   showObstacle,
   fieldSpec,
   probeData,
+  toolMode,
+  brushRadius,
+  onBrushStroke,
   onProbeRequest,
   onProbeLeave,
 }: CanvasViewportProps) {
@@ -38,6 +60,14 @@ export function CanvasViewport({
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const imageDataRef = useRef<ImageData | null>(null);
   const lastProbeTimeRef = useRef<number>(0);
+
+  // Active brush drag state
+  const dragRef = useRef<{
+    active: boolean;
+    erase: boolean;
+    lastX: number;
+    lastY: number;
+  }>({ active: false, erase: false, lastX: 0, lastY: 0 });
 
   const [bounds, setBounds] = useState<{ min: number; max: number; w: number; h: number }>({
     min: 0,
@@ -50,6 +80,11 @@ export function CanvasViewport({
     y: number;
     approxVal: number;
     isSolid: boolean;
+  } | null>(null);
+  const [brushCursor, setBrushCursor] = useState<{
+    cssX: number;
+    cssY: number;
+    cssRadius: number;
   } | null>(null);
 
   useEffect(() => {
@@ -123,17 +158,86 @@ export function CanvasViewport({
     );
   }, [frameVersion, colormapId, smoothRendering, showObstacle, latestFieldRef, latestObstacleRef]);
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const clientToGrid = (clientX: number, clientY: number) => {
     const field = latestFieldRef.current;
     const canvas = displayCanvasRef.current;
-    if (!field || !canvas) return;
+    if (!field || !canvas) return null;
 
     const rect = canvas.getBoundingClientRect();
-    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    const col = Math.min(field.width - 1, Math.floor(nx * field.width));
-    const row = Math.min(field.height - 1, Math.floor(ny * field.height));
+    const relX = clientX - rect.left;
+    const relY = clientY - rect.top;
+    const nx = Math.max(0, Math.min(1, relX / rect.width));
+    const ny = Math.max(0, Math.min(1, relY / rect.height));
+    const gridX = nx * (field.width - 1);
+    const gridY = ny * (field.height - 1);
+    const scaleX = rect.width / field.width;
+    return {
+      gridX,
+      gridY,
+      col: Math.min(field.width - 1, Math.floor(nx * field.width)),
+      row: Math.min(field.height - 1, Math.floor(ny * field.height)),
+      cssX: relX,
+      cssY: relY,
+      scaleX,
+      field,
+    };
+  };
 
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (toolMode === "probe") return;
+    e.preventDefault();
+    const coords = clientToGrid(e.clientX, e.clientY);
+    if (!coords) return;
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    // Right-click always erases even when Brush is active
+    const erase = toolMode === "eraser" || e.button === 2;
+    dragRef.current = {
+      active: true,
+      erase,
+      lastX: coords.gridX,
+      lastY: coords.gridY,
+    };
+    onBrushStroke(
+      coords.gridX,
+      coords.gridY,
+      coords.gridX,
+      coords.gridY,
+      brushRadius,
+      erase,
+    );
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const coords = clientToGrid(e.clientX, e.clientY);
+    if (!coords) return;
+
+    if (toolMode === "brush" || toolMode === "eraser") {
+      setHoverInfo(null);
+      setBrushCursor({
+        cssX: coords.cssX,
+        cssY: coords.cssY,
+        cssRadius: brushRadius * coords.scaleX,
+      });
+
+      if (dragRef.current.active) {
+        onBrushStroke(
+          dragRef.current.lastX,
+          dragRef.current.lastY,
+          coords.gridX,
+          coords.gridY,
+          brushRadius,
+          dragRef.current.erase,
+        );
+        dragRef.current.lastX = coords.gridX;
+        dragRef.current.lastY = coords.gridY;
+      }
+      return;
+    }
+
+    // Probe mode
+    setBrushCursor(null);
+    const { col, row, field } = coords;
     const idx = row * field.width + col;
     const rawU8 = field.payload[idx] ?? 0;
     const approxVal = field.minVal + (rawU8 / 255) * (field.maxVal - field.minVal);
@@ -153,8 +257,18 @@ export function CanvasViewport({
     }
   };
 
-  const handleMouseLeave = () => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragRef.current.active) {
+      dragRef.current.active = false;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    }
+  };
+
+  const handlePointerLeave = () => {
     setHoverInfo(null);
+    setBrushCursor(null);
     onProbeLeave();
   };
 
@@ -164,9 +278,16 @@ export function CanvasViewport({
     (t) => bounds.min + t * (bounds.max - bounds.min),
   );
 
+  const hintText =
+    toolMode === "brush"
+      ? "ЛКМ: рисовать препятствие · ПКМ: ластик"
+      : toolMode === "eraser"
+        ? "ЛКМ: стирать препятствие"
+        : "Вход: слева (Zou–He) · Выход: справа";
+
   return (
     <div
-      className="relative flex shrink-0 flex-col items-center justify-center p-4 lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:p-6"
+      className="relative flex shrink-0 flex-col items-center justify-center p-4 select-none lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:p-6"
       style={{ backgroundColor: "var(--bg-stage)" }}
     >
       <div
@@ -199,7 +320,7 @@ export function CanvasViewport({
             className="font-mono-tabular text-[11px]"
             style={{ color: "var(--text-muted)" }}
           >
-            Вход: слева (U∞ → +X)
+            {hintText}
           </span>
         </div>
 
@@ -213,10 +334,34 @@ export function CanvasViewport({
         >
           <canvas
             ref={displayCanvasRef}
-            onMouseMove={handleMouseMove}
-            onMouseLeave={handleMouseLeave}
-            className="block h-full w-full cursor-crosshair"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onPointerLeave={handlePointerLeave}
+            onContextMenu={(e) => {
+              if (toolMode !== "probe") e.preventDefault();
+            }}
+            className={`block h-full w-full touch-none ${
+              toolMode === "probe" ? "cursor-crosshair" : "cursor-none"
+            }`}
           />
+
+          {/* Brush / Eraser Circular Outline Cursor */}
+          {brushCursor && (toolMode === "brush" || toolMode === "eraser") && (
+            <div
+              className="pointer-events-none absolute rounded-full border"
+              style={{
+                left: brushCursor.cssX - brushCursor.cssRadius,
+                top: brushCursor.cssY - brushCursor.cssRadius,
+                width: brushCursor.cssRadius * 2,
+                height: brushCursor.cssRadius * 2,
+                borderColor: toolMode === "eraser" ? "#b42318" : "#181a1f",
+                borderStyle: toolMode === "eraser" ? "dashed" : "solid",
+                boxShadow: "0 0 0 1px rgba(255,255,255,0.85)",
+              }}
+            />
+          )}
 
           {/* Waiting Overlay */}
           {frameVersion === 0 && (
@@ -227,12 +372,12 @@ export function CanvasViewport({
                 color: "var(--text-secondary)",
               }}
             >
-              Ожидание потока данных от сервера…
+              Инициализация 2D LBM солвера на GPU…
             </div>
           )}
 
           {/* Crisp Matte Engineering Probe Box */}
-          {hoverInfo && (
+          {toolMode === "probe" && hoverInfo && (
             <div
               className="font-mono-tabular pointer-events-none absolute top-2.5 left-2.5 rounded-[2px] border px-2.5 py-1.5 text-[11px]"
               style={{
@@ -261,15 +406,20 @@ export function CanvasViewport({
               </div>
               {probeData && !probeData.is_solid && (
                 <div
-                  className="mt-1 flex items-center gap-3 border-t pt-1 text-[10px]"
+                  className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 border-t pt-1 text-[10px]"
                   style={{
                     borderColor: "var(--border-subtle)",
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <span>|V|={probeData.speed.toFixed(2)} м/с</span>
-                  <span>ω={probeData.vorticity.toFixed(2)} 1/с</span>
-                  <span>Δp={probeData.pressure.toFixed(1)} Па</span>
+                  <span>|V|={probeData.speed.toFixed(4)}</span>
+                  {probeData.ux !== undefined && probeData.uy !== undefined && (
+                    <span>
+                      u=({probeData.ux.toFixed(3)}, {probeData.uy.toFixed(3)})
+                    </span>
+                  )}
+                  <span>ω={probeData.vorticity.toFixed(4)}</span>
+                  <span>Δp={probeData.pressure.toFixed(4)}</span>
                 </div>
               )}
             </div>
@@ -299,7 +449,6 @@ export function CanvasViewport({
                   borderColor: "rgba(0,0,0,0.2)",
                 }}
               />
-              {/* Tick marks + numeric labels */}
               <div className="mt-1 flex justify-between">
                 {ticks.map((val, idx) => (
                   <div key={idx} className="flex flex-col items-center">

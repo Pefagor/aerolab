@@ -8,23 +8,27 @@ import type {
   SessionState,
   SolverInfo,
   TelemetryMessage,
+  ToolMode,
 } from "./api/types";
-import { SimWebSocketClient } from "./api/wsClient";
+import { type PresetUpdatePayload, SimWebSocketClient } from "./api/wsClient";
 import { ControlPanel } from "./components/ControlPanel";
 import { StatusBar } from "./components/StatusBar";
 import { type ThemeMode, WorkbenchToolbar } from "./components/WorkbenchToolbar";
 import { CanvasViewport } from "./viewport2d/CanvasViewport";
 
 const INITIAL_SESSION_STATE: SessionState = {
-  active_field: "speed",
+  active_field: "vorticity",
   paused: false,
   target_fps: 60,
-  substeps: 1,
+  substeps: 8,
   params: {
-    flow_speed: 12.0,
-    vortex_strength: 1.0,
-    shedding_freq: 1.15,
-    radius_ratio: 0.115,
+    u_inlet: 0.085,
+    viscosity: 0.02,
+    smoke_lines: 9,
+    preset: "cylinder",
+    naca_code: "2412",
+    aoa_deg: 0.0,
+    size_ratio: 0.22,
   },
 };
 
@@ -38,6 +42,51 @@ function getInitialTheme(): ThemeMode {
   return "light";
 }
 
+function paintLocalCapsule(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  radius: number,
+  erase: boolean,
+): void {
+  const r2 = radius * radius;
+  const minX = Math.max(4, Math.floor(Math.min(x0, x1) - radius));
+  const maxX = Math.min(width - 5, Math.ceil(Math.max(x0, x1) + radius));
+  const minY = Math.max(2, Math.floor(Math.min(y0, y1) - radius));
+  const maxY = Math.min(height - 3, Math.ceil(Math.max(y0, y1) + radius));
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const segLen2 = dx * dx + dy * dy;
+  const val = erase ? 0 : 1;
+
+  for (let row = minY; row <= maxY; row++) {
+    const rowOff = row * width;
+    for (let col = minX; col <= maxX; col++) {
+      let dist2: number;
+      if (segLen2 < 1e-6) {
+        const ox = col - x0;
+        const oy = row - y0;
+        dist2 = ox * ox + oy * oy;
+      } else {
+        const t = Math.max(0, Math.min(1, ((col - x0) * dx + (row - y0) * dy) / segLen2));
+        const px = x0 + t * dx;
+        const py = y0 + t * dy;
+        const ox = col - px;
+        const oy = row - py;
+        dist2 = ox * ox + oy * oy;
+      }
+      if (dist2 <= r2) {
+        mask[rowOff + col] = val;
+      }
+    }
+  }
+}
+
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
@@ -47,9 +96,11 @@ export function App() {
   const [telemetry, setTelemetry] = useState<TelemetryMessage | null>(null);
   const [probeData, setProbeData] = useState<ProbeData | null>(null);
 
-  const [colormapId, setColormapId] = useState<ColormapId>("turbo");
+  const [colormapId, setColormapId] = useState<ColormapId>("rdbu");
   const [smoothRendering, setSmoothRendering] = useState<boolean>(true);
   const [showObstacle, setShowObstacle] = useState<boolean>(true);
+  const [toolMode, setToolMode] = useState<ToolMode>("probe");
+  const [brushRadius, setBrushRadius] = useState<number>(6);
 
   const [renderFps, setRenderFps] = useState<number>(0);
   const [rttMs, setRttMs] = useState<number | null>(null);
@@ -59,6 +110,7 @@ export function App() {
   const latestFieldRef = useRef<BinaryFrame | null>(null);
   const latestObstacleRef = useRef<BinaryFrame | null>(null);
   const clientRef = useRef<SimWebSocketClient | null>(null);
+  const hasSyncedInitialCmapRef = useRef<boolean>(false);
 
   const statsWindowRef = useRef({
     lastTick: performance.now(),
@@ -82,6 +134,15 @@ export function App() {
         setRuntime(hello.runtime);
         setSolver(hello.solver);
         setSessionState(hello.state);
+        if (!hasSyncedInitialCmapRef.current) {
+          hasSyncedInitialCmapRef.current = true;
+          const activeSpec = hello.solver.fields.find(
+            (f) => f.name === hello.state.active_field,
+          );
+          if (activeSpec?.default_colormap) {
+            setColormapId(activeSpec.default_colormap);
+          }
+        }
       },
       onStateAck: (state) => {
         setSessionState(state);
@@ -104,7 +165,11 @@ export function App() {
         }
       },
       onObstacleFrame: (frame) => {
-        latestObstacleRef.current = frame;
+        // Clone into a mutable Uint8Array for optimistic local brush preview
+        latestObstacleRef.current = {
+          ...frame,
+          payload: new Uint8Array(frame.payload),
+        };
         setFrameVersion((v) => v + 1);
       },
       onTelemetry: (tel) => {
@@ -163,6 +228,49 @@ export function App() {
     [solver],
   );
 
+  const handleSelectPreset = useCallback((payload: PresetUpdatePayload) => {
+    setSessionState((prev) => ({
+      ...prev,
+      params: {
+        ...prev.params,
+        preset: payload.preset,
+        ...(payload.naca_code !== undefined ? { naca_code: payload.naca_code } : {}),
+        ...(payload.aoa_deg !== undefined ? { aoa_deg: payload.aoa_deg } : {}),
+        ...(payload.size_ratio !== undefined ? { size_ratio: payload.size_ratio } : {}),
+      },
+    }));
+    clientRef.current?.setPreset(payload);
+  }, []);
+
+  const handleBrushStroke = useCallback(
+    (
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number,
+      radius: number,
+      erase: boolean,
+    ) => {
+      // Optimistically paint local mask so stroke feedback is zero-latency
+      const obs = latestObstacleRef.current;
+      if (obs) {
+        paintLocalCapsule(obs.payload, obs.width, obs.height, x0, y0, x1, y1, radius, erase);
+        setFrameVersion((v) => v + 1);
+      }
+      clientRef.current?.brush(x0, y0, x1, y1, radius, erase);
+    },
+    [],
+  );
+
+  const handleClearObstacles = useCallback(() => {
+    const obs = latestObstacleRef.current;
+    if (obs) {
+      obs.payload.fill(0);
+      setFrameVersion((v) => v + 1);
+    }
+    clientRef.current?.clearObstacles();
+  }, []);
+
   const handleResize = useCallback((width: number, height: number) => {
     clientRef.current?.resize(width, height);
   }, []);
@@ -177,6 +285,8 @@ export function App() {
         for (const [k, v] of Object.entries(patch)) {
           if (k === "target_fps" && typeof v === "number") {
             next.target_fps = v;
+          } else if (k === "substeps" && typeof v === "number") {
+            next.substeps = v;
           } else {
             next.params[k] = v;
           }
@@ -207,11 +317,17 @@ export function App() {
       <WorkbenchToolbar
         status={status}
         runtime={runtime}
+        solver={solver}
         sessionState={sessionState}
         theme={theme}
+        toolMode={toolMode}
+        brushRadius={brushRadius}
         onTogglePause={handleTogglePause}
         onStepOnce={handleStepOnce}
         onReset={handleReset}
+        onSelectTool={setToolMode}
+        onSelectBrushRadius={setBrushRadius}
+        onClearObstacles={handleClearObstacles}
         onToggleTheme={handleToggleTheme}
       />
 
@@ -225,6 +341,9 @@ export function App() {
           showObstacle={showObstacle}
           fieldSpec={activeFieldSpec}
           probeData={probeData}
+          toolMode={toolMode}
+          brushRadius={brushRadius}
+          onBrushStroke={handleBrushStroke}
           onProbeRequest={handleProbeRequest}
           onProbeLeave={handleProbeLeave}
         />
@@ -239,6 +358,7 @@ export function App() {
           showObstacle={showObstacle}
           onSelectField={handleSelectField}
           onSelectColormap={setColormapId}
+          onSelectPreset={handleSelectPreset}
           onResize={handleResize}
           onParamChange={handleParamChange}
           onToggleSmooth={setSmoothRendering}

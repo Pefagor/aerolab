@@ -14,12 +14,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.geometry.shapes_2d import PresetConfig, parse_naca4_code
 from app.protocol import encode_field_u8, encode_obstacle_u8
 from app.runtime import RuntimeInfo, get_runtime_info, init_taichi
-from app.solvers import BaseSolver, DemoGpuSolver
+from app.solvers import BaseSolver, DemoGpuSolver, Lbm2DSolver
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+
+def _build_solver(name: str, width: int = 384, height: int = 192) -> BaseSolver:
+    if name == "demo_gpu":
+        return DemoGpuSolver(width=width, height=height)
+    solver = Lbm2DSolver(width=width, height=height)
+    # Pre-warm Metal shaders & seed initial boundary layer
+    solver.step(substeps=12)
+    return solver
 
 
 class SimulationSession:
@@ -31,16 +41,26 @@ class SimulationSession:
         self.active_field: str = solver.supported_fields[0].name
         self.paused: bool = False
         self.target_fps: int = 60
-        self.substeps: int = 1
+        self.substeps: int = 8 if isinstance(solver, Lbm2DSolver) else 1
         self.seq: int = 0
         self.lock = asyncio.Lock()
         self.needs_obstacle_sync: bool = True
         self.needs_single_frame: bool = True
 
+    def build_state_payload(self) -> dict[str, Any]:
+        return {
+            "active_field": self.active_field,
+            "paused": self.paused,
+            "target_fps": self.target_fps,
+            "substeps": self.substeps,
+            "params": self.solver.get_params(),
+        }
+
     def build_hello(self) -> dict[str, Any]:
         return {
             "type": "hello",
             "protocol_version": 1,
+            "stage": 2,
             "runtime": {
                 "arch": self.runtime.arch,
                 "device_label": self.runtime.device_label,
@@ -50,30 +70,23 @@ class SimulationSession:
                 "machine": self.runtime.machine,
             },
             "solver": self.solver.get_info(),
-            "state": {
-                "active_field": self.active_field,
-                "paused": self.paused,
-                "target_fps": self.target_fps,
-                "substeps": self.substeps,
-                "params": self.solver.get_params(),
-            },
+            "state": self.build_state_payload(),
         }
 
 
-def create_app() -> FastAPI:
+def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
     """Create and configure the FastAPI application."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         runtime = init_taichi()
         app.state.runtime = runtime
-        # Pre-warm a solver once so first Metal shader JIT completes on startup
-        app.state.default_solver = DemoGpuSolver(width=384, height=192)
+        app.state.default_solver = _build_solver(default_solver_name, width=384, height=192)
         yield
 
     app = FastAPI(
         title="AeroLab Simulation Server",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
 
@@ -96,7 +109,7 @@ def create_app() -> FastAPI:
         solver: BaseSolver | None = getattr(app.state, "default_solver", None)
         return {
             "status": "ok",
-            "stage": 1,
+            "stage": 2,
             "runtime": {
                 "arch": runtime.arch,
                 "device_label": runtime.device_label,
@@ -112,10 +125,8 @@ def create_app() -> FastAPI:
     async def simulation_ws(websocket: WebSocket) -> None:
         await websocket.accept()
         runtime = getattr(app.state, "runtime", None) or get_runtime_info()
-        # Reuse the warmed default solver for single-user local lab simplicity,
-        # or allocate fresh if desired; reusing keeps GPU memory minimal.
-        solver: BaseSolver = getattr(app.state, "default_solver", None) or DemoGpuSolver(
-            width=384, height=192
+        solver: BaseSolver = getattr(app.state, "default_solver", None) or _build_solver(
+            default_solver_name, width=384, height=192
         )
         session = SimulationSession(solver=solver, runtime=runtime)
 
@@ -194,7 +205,7 @@ def create_app() -> FastAPI:
                         if "target_fps" in params:
                             session.target_fps = max(10, min(120, int(params["target_fps"])))
                         if "substeps" in params:
-                            session.substeps = max(1, min(10, int(params["substeps"])))
+                            session.substeps = max(1, min(32, int(params["substeps"])))
                         old_radius = session.solver.get_params().get("radius_ratio")
                         updated = session.solver.set_params(params)
                         if updated.get("radius_ratio") != old_radius:
@@ -205,15 +216,58 @@ def create_app() -> FastAPI:
                         await websocket.send_json(
                             {
                                 "type": "state_ack",
-                                "state": {
-                                    "active_field": session.active_field,
-                                    "paused": session.paused,
-                                    "target_fps": session.target_fps,
-                                    "substeps": session.substeps,
-                                    "params": updated,
-                                },
+                                "state": session.build_state_payload(),
                             }
                         )
+
+                    elif msg_type == "brush":
+                        if isinstance(session.solver, Lbm2DSolver):
+                            session.solver.paint_stroke(
+                                x0=float(msg.get("x0", 0.0)),
+                                y0=float(msg.get("y0", 0.0)),
+                                x1=float(msg.get("x1", 0.0)),
+                                y1=float(msg.get("y1", 0.0)),
+                                radius=float(msg.get("radius", 6.0)),
+                                erase=bool(msg.get("erase", False)),
+                            )
+                            session.needs_obstacle_sync = True
+                            session.needs_single_frame = True
+
+                    elif msg_type == "set_preset":
+                        if isinstance(session.solver, Lbm2DSolver):
+                            cur = session.solver.get_params()
+                            raw_code = str(msg.get("naca_code", cur.get("naca_code", "2412")))
+                            _, _, _, clean_code = parse_naca4_code(raw_code)
+                            cfg = PresetConfig(
+                                preset=str(msg.get("preset", cur.get("preset", "cylinder"))),
+                                naca_code=clean_code,
+                                aoa_deg=float(msg.get("aoa_deg", cur.get("aoa_deg", 0.0))),
+                                size_ratio=float(
+                                    msg.get("size_ratio", cur.get("size_ratio", 0.22))
+                                ),
+                            )
+                            reset_flow = bool(msg.get("reset_flow", False))
+                            session.solver.apply_preset(cfg, reset_flow=reset_flow)
+                            session.needs_obstacle_sync = True
+                            session.needs_single_frame = True
+                            await websocket.send_json(
+                                {
+                                    "type": "state_ack",
+                                    "state": session.build_state_payload(),
+                                }
+                            )
+
+                    elif msg_type == "clear_obstacles":
+                        if isinstance(session.solver, Lbm2DSolver):
+                            session.solver.clear_obstacles()
+                            session.needs_obstacle_sync = True
+                            session.needs_single_frame = True
+                            await websocket.send_json(
+                                {
+                                    "type": "state_ack",
+                                    "state": session.build_state_payload(),
+                                }
+                            )
 
                     elif msg_type == "resize":
                         width = int(msg.get("width", session.solver.width))

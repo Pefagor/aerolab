@@ -78,13 +78,13 @@ def test_demo_gpu_solver_fields_and_resize() -> None:
 
 
 def test_api_health_and_ws_stream() -> None:
-    app = create_app()
+    app = create_app(default_solver_name="demo_gpu")
     with TestClient(app) as client:
         resp = client.get("/api/health")
         assert resp.status_code == 200
         body = resp.json()
         assert body["status"] == "ok"
-        assert body["stage"] == 1
+        assert body["stage"] >= 1
         assert body["runtime"]["arch"] in ("metal", "cpu", "cuda", "vulkan", "arm64", "x64")
 
         with client.websocket_connect("/ws/sim") as ws:

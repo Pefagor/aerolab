@@ -2,6 +2,7 @@ import type {
   BinaryFrame,
   ConnectionStatus,
   HelloMessage,
+  PresetId,
   ProbeData,
   SessionState,
   TelemetryMessage,
@@ -23,6 +24,14 @@ export interface SimClientCallbacks {
   onTelemetry: (telemetry: TelemetryMessage) => void;
   onProbeResult: (probe: ProbeData) => void;
   onRtt: (rttMs: number) => void;
+}
+
+export interface PresetUpdatePayload {
+  preset: PresetId;
+  naca_code?: string;
+  aoa_deg?: number;
+  size_ratio?: number;
+  reset_flow?: boolean;
 }
 
 export function parseBinaryFrame(buffer: ArrayBuffer): BinaryFrame | null {
@@ -201,6 +210,25 @@ export class SimWebSocketClient {
 
   setParams(params: Record<string, unknown>): void {
     this.sendJson({ type: "set_params", params });
+  }
+
+  setPreset(payload: PresetUpdatePayload): void {
+    this.sendJson({ type: "set_preset", ...payload });
+  }
+
+  brush(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    radius: number,
+    erase: boolean,
+  ): void {
+    this.sendJson({ type: "brush", x0, y0, x1, y1, radius, erase });
+  }
+
+  clearObstacles(): void {
+    this.sendJson({ type: "clear_obstacles" });
   }
 
   resize(width: number, height: number): void {

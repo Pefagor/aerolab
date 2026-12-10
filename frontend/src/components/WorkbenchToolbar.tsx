@@ -1,41 +1,78 @@
-import { Moon, Pause, Play, RotateCcw, StepForward, Sun } from "lucide-react";
-import type { ConnectionStatus, RuntimeInfo, SessionState } from "../api/types";
+import {
+  Crosshair,
+  Eraser,
+  Moon,
+  Paintbrush,
+  Pause,
+  Play,
+  RotateCcw,
+  StepForward,
+  Sun,
+  Trash2,
+} from "lucide-react";
+import type {
+  ConnectionStatus,
+  RuntimeInfo,
+  SessionState,
+  SolverInfo,
+  ToolMode,
+} from "../api/types";
 
 export type ThemeMode = "light" | "dark";
+
+const BRUSH_SIZES = [3, 6, 10, 16];
 
 interface WorkbenchToolbarProps {
   status: ConnectionStatus;
   runtime: RuntimeInfo | null;
+  solver: SolverInfo | null;
   sessionState: SessionState;
   theme: ThemeMode;
+  toolMode: ToolMode;
+  brushRadius: number;
   onTogglePause: () => void;
   onStepOnce: () => void;
   onReset: () => void;
+  onSelectTool: (tool: ToolMode) => void;
+  onSelectBrushRadius: (radius: number) => void;
+  onClearObstacles: () => void;
   onToggleTheme: () => void;
 }
 
 export function WorkbenchToolbar({
   status,
   runtime,
+  solver,
   sessionState,
   theme,
+  toolMode,
+  brushRadius,
   onTogglePause,
   onStepOnce,
   onReset,
+  onSelectTool,
+  onSelectBrushRadius,
+  onClearObstacles,
   onToggleTheme,
 }: WorkbenchToolbarProps) {
   const isConnected = status === "connected";
 
+  const toolItems: Array<{ id: ToolMode; label: string; icon: typeof Crosshair }> = [
+    { id: "probe", label: "Зонд", icon: Crosshair },
+    { id: "brush", label: "Кисть", icon: Paintbrush },
+    { id: "eraser", label: "Ластик", icon: Eraser },
+  ];
+
   return (
     <header
-      className="flex h-10 shrink-0 items-center justify-between gap-3 border-b px-3 select-none"
+      className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-1 select-none"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border)",
       }}
     >
-      {/* Left: App title + flat transport controls */}
-      <div className="flex items-center gap-3">
+      {/* Left: Title + Transport Controls */}
+      <div className="flex items-center gap-2.5">
         <div className="flex items-baseline gap-2">
           <span
             className="text-[13px] font-semibold tracking-tight"
@@ -44,19 +81,15 @@ export function WorkbenchToolbar({
             AeroLab
           </span>
           <span
-            className="hidden text-[11px] sm:inline"
+            className="hidden text-[11px] xl:inline"
             style={{ color: "var(--text-muted)" }}
           >
-            Этап 1 · GPU Benchmark
+            {solver?.label ?? "2D LBM (D2Q9)"} · Песочница
           </span>
         </div>
 
-        <div
-          className="h-4 w-px"
-          style={{ backgroundColor: "var(--border)" }}
-        />
+        <div className="h-4 w-px" style={{ backgroundColor: "var(--border)" }} />
 
-        {/* Flat CAD/ParaView-style transport group */}
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -90,8 +123,8 @@ export function WorkbenchToolbar({
           <button
             type="button"
             onClick={onStepOnce}
-            title="Выполнить 1 шаг расчёта"
-            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors hover:opacity-90"
+            title="Выполнить 1 пакет шагов LBM"
+            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
             style={{
               backgroundColor: "var(--bg-control)",
               borderColor: "var(--border)",
@@ -105,8 +138,8 @@ export function WorkbenchToolbar({
           <button
             type="button"
             onClick={onReset}
-            title="Сбросить поле и время"
-            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors hover:opacity-90"
+            title="Сбросить поле скоростей и дыма"
+            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
             style={{
               backgroundColor: "var(--bg-control)",
               borderColor: "var(--border)",
@@ -119,10 +152,94 @@ export function WorkbenchToolbar({
         </div>
       </div>
 
-      {/* Right: Plain compute indicator + Light/Dark switch */}
-      <div className="flex items-center gap-3 text-[12px]">
+      {/* Center: Interactive Sandbox Tools (Probe / Brush / Eraser + Brush Size + Clear) */}
+      <div className="flex items-center gap-2">
         <div
-          className="hidden items-center gap-2 md:flex"
+          className="flex overflow-hidden rounded-[3px] border"
+          style={{ borderColor: "var(--border)" }}
+        >
+          {toolItems.map((item, idx) => {
+            const Icon = item.icon;
+            const active = toolMode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onSelectTool(item.id)}
+                className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] transition-colors"
+                style={{
+                  backgroundColor: active
+                    ? "var(--accent)"
+                    : "var(--bg-control)",
+                  color: active ? "var(--accent-text)" : "var(--text-primary)",
+                  borderLeft: idx > 0 ? "1px solid var(--border)" : "none",
+                  fontWeight: active ? 600 : 400,
+                }}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {(toolMode === "brush" || toolMode === "eraser") && (
+          <div className="flex items-center gap-1">
+            <span
+              className="font-mono-tabular text-[11px]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              R:
+            </span>
+            <div
+              className="flex overflow-hidden rounded-[3px] border"
+              style={{ borderColor: "var(--border)" }}
+            >
+              {BRUSH_SIZES.map((sz, idx) => {
+                const active = brushRadius === sz;
+                return (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => onSelectBrushRadius(sz)}
+                    className="font-mono-tabular h-7 px-2 text-[11px] transition-colors"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--bg-control-active)"
+                        : "var(--bg-control)",
+                      color: active ? "var(--accent)" : "var(--text-secondary)",
+                      borderLeft: idx > 0 ? "1px solid var(--border)" : "none",
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {sz}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={onClearObstacles}
+          title="Удалить все препятствия в трубе"
+          className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
+          style={{
+            backgroundColor: "var(--bg-control)",
+            borderColor: "var(--border)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          <span className="hidden md:inline">Очистить</span>
+        </button>
+      </div>
+
+      {/* Right: Hardware indicator + Theme switch */}
+      <div className="flex items-center gap-2.5 text-[12px]">
+        <div
+          className="hidden items-center gap-1.5 lg:flex"
           style={{ color: "var(--text-secondary)" }}
         >
           <span
@@ -137,11 +254,6 @@ export function WorkbenchToolbar({
             {runtime ? runtime.device_label : "Инициализация..."}
           </span>
         </div>
-
-        <div
-          className="hidden h-4 w-px md:block"
-          style={{ backgroundColor: "var(--border)" }}
-        />
 
         <button
           type="button"

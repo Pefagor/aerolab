@@ -4,6 +4,10 @@ export type ConnectionStatus =
   | "reconnecting"
   | "disconnected";
 
+export type ToolMode = "probe" | "brush" | "eraser";
+
+export type PresetId = "cylinder" | "naca" | "square" | "wedge" | "empty";
+
 export interface RuntimeInfo {
   arch: string;
   device_label: string;
@@ -33,11 +37,14 @@ export interface SolverInfo {
 }
 
 export interface SolverParams {
-  flow_speed: number;
-  vortex_strength: number;
-  shedding_freq: number;
-  radius_ratio: number;
-  [key: string]: number | boolean | string;
+  u_inlet?: number;
+  viscosity?: number;
+  smoke_lines?: number;
+  preset?: PresetId;
+  naca_code?: string;
+  aoa_deg?: number;
+  size_ratio?: number;
+  [key: string]: number | boolean | string | undefined;
 }
 
 export interface SessionState {
@@ -51,6 +58,7 @@ export interface SessionState {
 export interface HelloMessage {
   type: "hello";
   protocol_version: number;
+  stage?: number;
   runtime: RuntimeInfo;
   solver: SolverInfo;
   state: SessionState;
@@ -72,8 +80,12 @@ export interface TelemetryMessage {
   encode_ms: number;
   frame_bytes: number;
   metrics: {
-    sim_time_s?: number;
-    dynamic_pressure_pa?: number;
+    reynolds?: number;
+    tau?: number;
+    mach_lattice?: number;
+    max_speed?: number;
+    solid_cells?: number;
+    char_length?: number;
     cells?: number;
     [key: string]: number | undefined;
   };
@@ -84,9 +96,12 @@ export interface ProbeData {
   y: number;
   phys_y: number;
   is_solid: boolean;
+  ux?: number;
+  uy?: number;
   speed: number;
   vorticity: number;
   pressure: number;
+  smoke?: number;
 }
 
 export interface BinaryFrame {
