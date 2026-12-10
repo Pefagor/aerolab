@@ -15,6 +15,7 @@ dist/
 dist-ssr/
 *.local
 .vite/
+*.tsbuildinfo
 
 # macOS / OS
 .DS_Store

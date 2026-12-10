@@ -4,8 +4,37 @@
 
 ## Архитектура
 
-- **Backend:** Python 3.12 + Taichi (GPU: Apple Metal / CUDA / Vulkan) + FastAPI (Binary WebSocket + REST)
-- **Frontend:** React + TypeScript + Vite + 2D Canvas / Three.js
+- **Backend:** Python 3.12 (`uv`) + Taichi (GPU: Apple Metal / CUDA / Vulkan) + FastAPI (Binary WebSocket + REST)
+- **Frontend:** React 19 + TypeScript + Vite + Tailwind CSS v4 + 2D Canvas / Three.js
+- **Подробный план:** [docs/implementation_plan.md](docs/implementation_plan.md)
+
+## Быстрый старт (macOS Apple Silicon / Linux)
+
+### 1. Установка зависимостей (один раз)
+```bash
+# Backend (важно: Python 3.12 для готовых сборок Taichi под Apple Metal)
+uv sync --directory backend --python /opt/homebrew/bin/python3.12
+
+# Frontend
+npm --prefix frontend install
+npm --prefix frontend run build
+```
+
+### 2. Запуск одной командой
+```bash
+python3 run.py
+```
+*(Скрипт автоматически переключится на `backend/.venv/bin/python` (Python 3.12), поднимет сервер на Apple Metal GPU и откроет интерфейс в браузере. Если порт `8000` занят, укажите другой, например `python3 run.py --port 8090`.)*
+
+### 3. Режим разработки (hot reload) и тесты
+```bash
+# Dev-режим (FastAPI reload + Vite dev server на :5173)
+python3 run.py --dev
+
+# Автотесты бэкенда (Apple Metal GPU / CPU)
+AEROLAB_ARCH=metal backend/.venv/bin/pytest backend/tests
+AEROLAB_ARCH=cpu backend/.venv/bin/pytest backend/tests
+```
 
 ## Запланированные физические методы
 
@@ -15,10 +44,10 @@
 
 ## Дорожная карта
 
-- [ ] Этап 1: Каркас проекта и проверка связки Taichi (Apple Metal GPU) → WebSocket → Web UI
+- [x] Этап 1: Каркас проекта и проверка связки Taichi (Apple Metal GPU) → Binary WebSocket → Web UI
 - [ ] Этап 2: 2D-аэротруба на LBM (D2Q9) + режим «Песочница» (кисть, профили NACA, цветовые карты)
 - [ ] Этап 3: Выбор физических методов в 2D (LBM, LBM+LES, Stable Fluids, панельный метод)
 - [ ] Этап 4: Режим «Инженерный расчёт» (единицы СИ, `Cd`/`Cl`, графики сходимости, зонд, CSV/JSON, валидация)
 - [ ] Этап 5: 3D-солверы на GPU (LBM D3Q19 + Stable Fluids 3D, срезы и 3D streamlines)
 - [ ] Этап 6: 3D-интерфейс (Three.js), импорт `.stl`/`.obj` и экспорт VTK (`.vti`)
-- [ ] Этап 7: Полировка, сохранение сцен и запуск одной командой (`run.py`)
+- [ ] Этап 7: Полировка, сохранение сцен и финальная документация

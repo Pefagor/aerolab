@@ -1,0 +1,221 @@
+import type {
+  BinaryFrame,
+  ConnectionStatus,
+  HelloMessage,
+  ProbeData,
+  SessionState,
+  TelemetryMessage,
+} from "./types";
+
+const FRAME_MAGIC = 0x4f524541; // "AERO" little-endian
+const HEADER_SIZE = 40;
+
+export const FRAME_TYPE_FIELD_U8 = 1;
+export const FRAME_TYPE_FIELD_F32 = 2;
+export const FRAME_TYPE_OBSTACLE_U8 = 3;
+
+export interface SimClientCallbacks {
+  onStatus: (status: ConnectionStatus) => void;
+  onHello: (hello: HelloMessage) => void;
+  onStateAck: (state: SessionState) => void;
+  onFieldFrame: (frame: BinaryFrame) => void;
+  onObstacleFrame: (frame: BinaryFrame) => void;
+  onTelemetry: (telemetry: TelemetryMessage) => void;
+  onProbeResult: (probe: ProbeData) => void;
+  onRtt: (rttMs: number) => void;
+}
+
+export function parseBinaryFrame(buffer: ArrayBuffer): BinaryFrame | null {
+  if (buffer.byteLength < HEADER_SIZE) return null;
+  const view = new DataView(buffer);
+  const magic = view.getUint32(0, true);
+  if (magic !== FRAME_MAGIC) return null;
+
+  const version = view.getUint16(4, true);
+  const frameType = view.getUint16(6, true);
+  const width = view.getUint32(8, true);
+  const height = view.getUint32(12, true);
+  const step = view.getUint32(16, true);
+  const fieldId = view.getUint32(20, true);
+  const minVal = view.getFloat32(24, true);
+  const maxVal = view.getFloat32(28, true);
+  const computeMs = view.getFloat32(32, true);
+  const seq = view.getUint32(36, true);
+
+  const expected = width * height;
+  if (
+    (frameType === FRAME_TYPE_FIELD_U8 || frameType === FRAME_TYPE_OBSTACLE_U8) &&
+    buffer.byteLength < HEADER_SIZE + expected
+  ) {
+    return null;
+  }
+
+  const payload = new Uint8Array(buffer, HEADER_SIZE, expected);
+  return {
+    version,
+    frameType,
+    width,
+    height,
+    step,
+    fieldId,
+    minVal,
+    maxVal,
+    computeMs,
+    seq,
+    byteLength: buffer.byteLength,
+    payload,
+  };
+}
+
+export class SimWebSocketClient {
+  private ws: WebSocket | null = null;
+  private callbacks: SimClientCallbacks;
+  private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private closedByUser = false;
+  private reconnectDelayMs = 400;
+  private smoothedRttMs: number | null = null;
+
+  constructor(callbacks: SimClientCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  private getWsUrl(): string {
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${window.location.host}/ws/sim`;
+  }
+
+  connect(): void {
+    this.closedByUser = false;
+    this.openSocket("connecting");
+  }
+
+  disconnect(): void {
+    this.closedByUser = true;
+    this.clearTimers();
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+    this.callbacks.onStatus("disconnected");
+  }
+
+  private openSocket(initialStatus: ConnectionStatus): void {
+    this.clearTimers();
+    this.callbacks.onStatus(initialStatus);
+
+    const ws = new WebSocket(this.getWsUrl());
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.reconnectDelayMs = 400;
+      this.callbacks.onStatus("connected");
+      this.sendPing();
+      this.pingTimer = window.setInterval(() => this.sendPing(), 1000);
+    };
+
+    ws.onmessage = (event: MessageEvent) => {
+      if (event.data instanceof ArrayBuffer) {
+        const frame = parseBinaryFrame(event.data);
+        if (!frame) return;
+        if (frame.frameType === FRAME_TYPE_FIELD_U8) {
+          this.callbacks.onFieldFrame(frame);
+        } else if (frame.frameType === FRAME_TYPE_OBSTACLE_U8) {
+          this.callbacks.onObstacleFrame(frame);
+        }
+        return;
+      }
+
+      if (typeof event.data === "string") {
+        try {
+          const msg = JSON.parse(event.data);
+          switch (msg.type) {
+            case "hello":
+              this.callbacks.onHello(msg as HelloMessage);
+              break;
+            case "state_ack":
+              this.callbacks.onStateAck(msg.state as SessionState);
+              break;
+            case "telemetry":
+              this.callbacks.onTelemetry(msg as TelemetryMessage);
+              break;
+            case "probe_result":
+              this.callbacks.onProbeResult(msg.data as ProbeData);
+              break;
+            case "pong": {
+              const sent = Number(msg.client_ts);
+              if (Number.isFinite(sent)) {
+                const rawRtt = Math.max(0.05, performance.now() - sent);
+                this.smoothedRttMs =
+                  this.smoothedRttMs === null
+                    ? rawRtt
+                    : this.smoothedRttMs * 0.65 + rawRtt * 0.35;
+                this.callbacks.onRtt(this.smoothedRttMs);
+              }
+              break;
+            }
+          }
+        } catch {
+          // Ignore malformed JSON messages
+        }
+      }
+    };
+
+    ws.onclose = () => {
+      this.clearTimers();
+      this.ws = null;
+      if (this.closedByUser) return;
+      this.callbacks.onStatus("reconnecting");
+      this.reconnectTimer = window.setTimeout(() => {
+        this.reconnectDelayMs = Math.min(3000, this.reconnectDelayMs * 1.5);
+        this.openSocket("reconnecting");
+      }, this.reconnectDelayMs);
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private sendJson(payload: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
+    }
+  }
+
+  private sendPing(): void {
+    this.sendJson({ type: "ping", client_ts: performance.now() });
+  }
+
+  setParams(params: Record<string, unknown>): void {
+    this.sendJson({ type: "set_params", params });
+  }
+
+  resize(width: number, height: number): void {
+    this.sendJson({ type: "resize", width, height });
+  }
+
+  reset(): void {
+    this.sendJson({ type: "reset" });
+  }
+
+  stepOnce(): void {
+    this.sendJson({ type: "step_once" });
+  }
+
+  probe(x: number, y: number): void {
+    this.sendJson({ type: "probe", x, y });
+  }
+}

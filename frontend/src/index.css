@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  /* Custom sleek range slider styling */
+  input[type="range"] {
+    accent-color: #38bdf8;
+  }
+}
