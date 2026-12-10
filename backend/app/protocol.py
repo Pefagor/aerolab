@@ -36,6 +36,7 @@ FIELD_IDS: Final[dict[str, int]] = {
     "vorticity": 1,
     "pressure": 2,
     "smoke": 3,
+    "streamlines": 4,
 }
 
 FIELD_ID_TO_NAME: Final[dict[int, str]] = {v: k for k, v in FIELD_IDS.items()}

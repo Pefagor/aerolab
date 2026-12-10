@@ -56,11 +56,18 @@ export function WorkbenchToolbar({
   onToggleTheme,
 }: WorkbenchToolbarProps) {
   const isConnected = status === "connected";
+  const supportsBrush = solver?.supports_brush ?? true;
+  const isSteady = solver?.is_steady ?? false;
 
-  const toolItems: Array<{ id: ToolMode; label: string; icon: typeof Crosshair }> = [
+  const toolItems: Array<{
+    id: ToolMode;
+    label: string;
+    icon: typeof Crosshair;
+    disabled?: boolean;
+  }> = [
     { id: "probe", label: "Зонд", icon: Crosshair },
-    { id: "brush", label: "Кисть", icon: Paintbrush },
-    { id: "eraser", label: "Ластик", icon: Eraser },
+    { id: "brush", label: "Кисть", icon: Paintbrush, disabled: !supportsBrush },
+    { id: "eraser", label: "Ластик", icon: Eraser, disabled: !supportsBrush },
   ];
 
   return (
@@ -84,75 +91,104 @@ export function WorkbenchToolbar({
             className="hidden text-[11px] xl:inline"
             style={{ color: "var(--text-muted)" }}
           >
-            {solver?.label ?? "2D LBM (D2Q9)"} · Песочница
+            {solver?.label ?? "2D LBM (D2Q9)"}
           </span>
         </div>
 
         <div className="h-4 w-px" style={{ backgroundColor: "var(--border)" }} />
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={onTogglePause}
-            className="flex h-7 items-center gap-1.5 rounded-[3px] border px-2.5 text-[12px] font-medium transition-colors"
-            style={
-              sessionState.paused
-                ? {
-                    backgroundColor: "var(--accent)",
-                    borderColor: "var(--accent)",
-                    color: "var(--accent-text)",
-                  }
-                : {
-                    backgroundColor: "var(--bg-control)",
-                    borderColor: "var(--border)",
-                    color: "var(--text-primary)",
-                  }
-            }
-          >
-            {sessionState.paused ? (
-              <>
-                <Play className="h-3.5 w-3.5" /> Старт
-              </>
-            ) : (
-              <>
-                <Pause className="h-3.5 w-3.5" /> Пауза
-              </>
-            )}
-          </button>
+        {isSteady ? (
+          <div className="flex items-center gap-2">
+            <span
+              className="font-mono-tabular rounded-[3px] border px-2 py-1 text-[11px]"
+              style={{
+                backgroundColor: "var(--bg-control)",
+                borderColor: "var(--border)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              Стационарный расчёт
+            </span>
+            <button
+              type="button"
+              onClick={onReset}
+              title="Пересчитать потенциальное обтекание"
+              className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
+              style={{
+                backgroundColor: "var(--bg-control)",
+                borderColor: "var(--border)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Пересчитать</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onTogglePause}
+              className="flex h-7 items-center gap-1.5 rounded-[3px] border px-2.5 text-[12px] font-medium transition-colors"
+              style={
+                sessionState.paused
+                  ? {
+                      backgroundColor: "var(--accent)",
+                      borderColor: "var(--accent)",
+                      color: "var(--accent-text)",
+                    }
+                  : {
+                      backgroundColor: "var(--bg-control)",
+                      borderColor: "var(--border)",
+                      color: "var(--text-primary)",
+                    }
+              }
+            >
+              {sessionState.paused ? (
+                <>
+                  <Play className="h-3.5 w-3.5" /> Старт
+                </>
+              ) : (
+                <>
+                  <Pause className="h-3.5 w-3.5" /> Пауза
+                </>
+              )}
+            </button>
 
-          <button
-            type="button"
-            onClick={onStepOnce}
-            title="Выполнить 1 пакет шагов LBM"
-            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
-            style={{
-              backgroundColor: "var(--bg-control)",
-              borderColor: "var(--border)",
-              color: "var(--text-primary)",
-            }}
-          >
-            <StepForward className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Шаг</span>
-          </button>
+            <button
+              type="button"
+              onClick={onStepOnce}
+              title="Выполнить 1 пакет шагов"
+              className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
+              style={{
+                backgroundColor: "var(--bg-control)",
+                borderColor: "var(--border)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <StepForward className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Шаг</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={onReset}
-            title="Сбросить поле скоростей и дыма"
-            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
-            style={{
-              backgroundColor: "var(--bg-control)",
-              borderColor: "var(--border)",
-              color: "var(--text-primary)",
-            }}
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Сброс</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={onReset}
+              title="Сбросить поле скоростей и дыма"
+              className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
+              style={{
+                backgroundColor: "var(--bg-control)",
+                borderColor: "var(--border)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Сброс</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Center: Interactive Sandbox Tools (Probe / Brush / Eraser + Brush Size + Clear) */}
+      {/* Center: Interactive Sandbox Tools */}
       <div className="flex items-center gap-2">
         <div
           className="flex overflow-hidden rounded-[3px] border"
@@ -165,8 +201,14 @@ export function WorkbenchToolbar({
               <button
                 key={item.id}
                 type="button"
+                disabled={item.disabled}
+                title={
+                  item.disabled
+                    ? "Доступно для сеточных солверов (LBM, Stable Fluids)"
+                    : item.label
+                }
                 onClick={() => onSelectTool(item.id)}
-                className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] transition-colors"
+                className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-40"
                 style={{
                   backgroundColor: active
                     ? "var(--accent)"
@@ -183,7 +225,7 @@ export function WorkbenchToolbar({
           })}
         </div>
 
-        {(toolMode === "brush" || toolMode === "eraser") && (
+        {supportsBrush && (toolMode === "brush" || toolMode === "eraser") && (
           <div className="flex items-center gap-1">
             <span
               className="font-mono-tabular text-[11px]"
@@ -220,20 +262,22 @@ export function WorkbenchToolbar({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={onClearObstacles}
-          title="Удалить все препятствия в трубе"
-          className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
-          style={{
-            backgroundColor: "var(--bg-control)",
-            borderColor: "var(--border)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">Очистить</span>
-        </button>
+        {supportsBrush && (
+          <button
+            type="button"
+            onClick={onClearObstacles}
+            title="Удалить все препятствия в трубе"
+            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
+            style={{
+              backgroundColor: "var(--bg-control)",
+              borderColor: "var(--border)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">Очистить</span>
+          </button>
+        )}
       </div>
 
       {/* Right: Hardware indicator + Theme switch */}

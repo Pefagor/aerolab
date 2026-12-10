@@ -1,8 +1,14 @@
-import type { ConnectionStatus, RuntimeInfo, TelemetryMessage } from "../api/types";
+import type {
+  ConnectionStatus,
+  RuntimeInfo,
+  SolverInfo,
+  TelemetryMessage,
+} from "../api/types";
 
 interface StatusBarProps {
   status: ConnectionStatus;
   runtime: RuntimeInfo | null;
+  solver: SolverInfo | null;
   renderFps: number;
   rttMs: number | null;
   bandwidthMBps: number;
@@ -14,6 +20,7 @@ interface StatusBarProps {
 export function StatusBar({
   status,
   runtime,
+  solver,
   renderFps,
   rttMs,
   bandwidthMBps,
@@ -22,6 +29,7 @@ export function StatusBar({
   gridHeight,
 }: StatusBarProps) {
   const isConnected = status === "connected";
+  const isSteady = solver?.is_steady ?? false;
   const statusText =
     status === "connected"
       ? "Подключено"
@@ -31,6 +39,8 @@ export function StatusBar({
 
   const reynolds = telemetry?.metrics?.reynolds;
   const mach = telemetry?.metrics?.mach_lattice;
+  const cl = telemetry?.metrics?.cl;
+  const cmC4 = telemetry?.metrics?.cm_c4;
 
   return (
     <footer
@@ -41,7 +51,7 @@ export function StatusBar({
         color: "var(--text-secondary)",
       }}
     >
-      {/* Left: Connection + Backend + Grid */}
+      {/* Left: Connection + Backend + Grid + Physics KPIs */}
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
         <span className="flex items-center gap-1.5">
           <span
@@ -68,50 +78,81 @@ export function StatusBar({
         </span>
 
         <span className="hidden sm:inline">
-          {gridWidth}×{gridHeight} ({(gridWidth * gridHeight).toLocaleString("ru-RU")})
+          {gridWidth}×{gridHeight}
         </span>
 
-        {reynolds !== undefined && (
+        {cl !== undefined ? (
           <>
             <span style={{ color: "var(--border-strong)" }}>|</span>
             <span>
-              Re:{" "}
+              Cl:{" "}
               <strong style={{ color: "var(--text-primary)" }}>
-                {reynolds.toFixed(0)}
+                {cl >= 0 ? `+${cl.toFixed(3)}` : cl.toFixed(3)}
               </strong>
             </span>
+            {cmC4 !== undefined && (
+              <>
+                <span className="hidden md:inline" style={{ color: "var(--border-strong)" }}>
+                  |
+                </span>
+                <span className="hidden md:inline">
+                  Cm:{" "}
+                  <strong style={{ color: "var(--text-primary)" }}>
+                    {cmC4.toFixed(3)}
+                  </strong>
+                </span>
+              </>
+            )}
           </>
-        )}
-
-        {mach !== undefined && (
-          <>
-            <span className="hidden md:inline" style={{ color: "var(--border-strong)" }}>
-              |
-            </span>
-            <span className="hidden md:inline">
-              Ma:{" "}
-              <strong style={{ color: "var(--text-primary)" }}>
-                {mach.toFixed(3)}
-              </strong>
-            </span>
-          </>
+        ) : (
+          reynolds !== undefined && (
+            <>
+              <span style={{ color: "var(--border-strong)" }}>|</span>
+              <span>
+                Re:{" "}
+                <strong style={{ color: "var(--text-primary)" }}>
+                  {reynolds.toFixed(0)}
+                </strong>
+              </span>
+              {mach !== undefined && (
+                <>
+                  <span className="hidden md:inline" style={{ color: "var(--border-strong)" }}>
+                    |
+                  </span>
+                  <span className="hidden md:inline">
+                    Ma:{" "}
+                    <strong style={{ color: "var(--text-primary)" }}>
+                      {mach.toFixed(3)}
+                    </strong>
+                  </span>
+                </>
+              )}
+            </>
+          )
         )}
       </div>
 
       {/* Right: Real-time numeric telemetry */}
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-        <span>
-          FPS:{" "}
-          <strong style={{ color: "var(--text-primary)" }}>
-            {renderFps.toFixed(0)}
-          </strong>
-          {telemetry ? ` / ${telemetry.server_fps.toFixed(0)} srv` : ""}
-        </span>
+        {isSteady ? (
+          <span>
+            Режим:{" "}
+            <strong style={{ color: "var(--text-primary)" }}>Стационарный</strong>
+          </span>
+        ) : (
+          <span>
+            FPS:{" "}
+            <strong style={{ color: "var(--text-primary)" }}>
+              {renderFps.toFixed(0)}
+            </strong>
+            {telemetry ? ` / ${telemetry.server_fps.toFixed(0)} srv` : ""}
+          </span>
+        )}
 
         <span style={{ color: "var(--border-strong)" }}>|</span>
 
         <span>
-          GPU:{" "}
+          {isSteady ? "Расчёт:" : "GPU:"}{" "}
           <strong style={{ color: "var(--text-primary)" }}>
             {telemetry ? `${telemetry.compute_ms.toFixed(2)} мс` : "—"}
           </strong>
@@ -126,16 +167,19 @@ export function StatusBar({
           </strong>
         </span>
 
-        <span className="hidden lg:inline" style={{ color: "var(--border-strong)" }}>
-          |
-        </span>
-
-        <span className="hidden lg:inline">
-          WS:{" "}
-          <strong style={{ color: "var(--text-primary)" }}>
-            {bandwidthMBps.toFixed(2)} МБ/с
-          </strong>
-        </span>
+        {!isSteady && (
+          <>
+            <span className="hidden lg:inline" style={{ color: "var(--border-strong)" }}>
+              |
+            </span>
+            <span className="hidden lg:inline">
+              WS:{" "}
+              <strong style={{ color: "var(--text-primary)" }}>
+                {bandwidthMBps.toFixed(2)} МБ/с
+              </strong>
+            </span>
+          </>
+        )}
 
         <span className="hidden sm:inline" style={{ color: "var(--border-strong)" }}>
           |

@@ -50,6 +50,10 @@ class BaseSolver(ABC):
     label: str = "Base Solver"
     description: str = ""
     dimension: int = 2
+    supports_brush: bool = False
+    supports_presets: bool = False
+    is_steady: bool = False
+    default_substeps: int = 1
     supported_fields: tuple[FieldSpec, ...] = ()
 
     def __init__(self, width: int, height: int) -> None:
@@ -107,6 +111,10 @@ class BaseSolver(ABC):
             "label": self.label,
             "description": self.description,
             "dimension": self.dimension,
+            "supports_brush": self.supports_brush,
+            "supports_presets": self.supports_presets,
+            "is_steady": self.is_steady,
+            "default_substeps": self.default_substeps,
             "width": self.width,
             "height": self.height,
             "fields": [

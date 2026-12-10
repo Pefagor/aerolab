@@ -6,6 +6,7 @@ import type {
   ProbeData,
   RuntimeInfo,
   SessionState,
+  SolverCatalogItem,
   SolverInfo,
   TelemetryMessage,
   ToolMode,
@@ -91,6 +92,7 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
+  const [availableSolvers, setAvailableSolvers] = useState<SolverCatalogItem[]>([]);
   const [solver, setSolver] = useState<SolverInfo | null>(null);
   const [sessionState, setSessionState] = useState<SessionState>(INITIAL_SESSION_STATE);
   const [telemetry, setTelemetry] = useState<TelemetryMessage | null>(null);
@@ -110,7 +112,7 @@ export function App() {
   const latestFieldRef = useRef<BinaryFrame | null>(null);
   const latestObstacleRef = useRef<BinaryFrame | null>(null);
   const clientRef = useRef<SimWebSocketClient | null>(null);
-  const hasSyncedInitialCmapRef = useRef<boolean>(false);
+  const lastSolverNameRef = useRef<string>("");
 
   const statsWindowRef = useRef({
     lastTick: performance.now(),
@@ -132,10 +134,16 @@ export function App() {
       onStatus: setStatus,
       onHello: (hello) => {
         setRuntime(hello.runtime);
+        if (hello.available_solvers) {
+          setAvailableSolvers(hello.available_solvers);
+        }
         setSolver(hello.solver);
         setSessionState(hello.state);
-        if (!hasSyncedInitialCmapRef.current) {
-          hasSyncedInitialCmapRef.current = true;
+        if (hello.solver.supports_brush === false) {
+          setToolMode("probe");
+        }
+        if (lastSolverNameRef.current !== hello.solver.name) {
+          lastSolverNameRef.current = hello.solver.name;
           const activeSpec = hello.solver.fields.find(
             (f) => f.name === hello.state.active_field,
           );
@@ -165,7 +173,6 @@ export function App() {
         }
       },
       onObstacleFrame: (frame) => {
-        // Clone into a mutable Uint8Array for optimistic local brush preview
         latestObstacleRef.current = {
           ...frame,
           payload: new Uint8Array(frame.payload),
@@ -216,6 +223,12 @@ export function App() {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   }, []);
 
+  const handleSelectSolver = useCallback((solverName: string) => {
+    setRenderFps(0);
+    setBandwidthMBps(0);
+    clientRef.current?.setSolver(solverName);
+  }, []);
+
   const handleSelectField = useCallback(
     (fieldName: string) => {
       setSessionState((prev) => ({ ...prev, active_field: fieldName }));
@@ -251,7 +264,6 @@ export function App() {
       radius: number,
       erase: boolean,
     ) => {
-      // Optimistically paint local mask so stroke feedback is zero-latency
       const obs = latestObstacleRef.current;
       if (obs) {
         paintLocalCapsule(obs.payload, obs.width, obs.height, x0, y0, x1, y1, radius, erase);
@@ -349,6 +361,7 @@ export function App() {
         />
 
         <ControlPanel
+          availableSolvers={availableSolvers}
           solver={solver}
           runtime={runtime}
           sessionState={sessionState}
@@ -356,6 +369,7 @@ export function App() {
           colormapId={colormapId}
           smoothRendering={smoothRendering}
           showObstacle={showObstacle}
+          onSelectSolver={handleSelectSolver}
           onSelectField={handleSelectField}
           onSelectColormap={setColormapId}
           onSelectPreset={handleSelectPreset}
@@ -369,6 +383,7 @@ export function App() {
       <StatusBar
         status={status}
         runtime={runtime}
+        solver={solver}
         renderFps={renderFps}
         rttMs={rttMs}
         bandwidthMBps={bandwidthMBps}

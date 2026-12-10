@@ -17,6 +17,16 @@ export interface RuntimeInfo {
   machine: string;
 }
 
+export interface SolverCatalogItem {
+  name: string;
+  short_label: string;
+  label: string;
+  description: string;
+  dimension: number;
+  supports_brush: boolean;
+  is_steady: boolean;
+}
+
 export interface FieldSpec {
   name: string;
   field_id: number;
@@ -31,6 +41,10 @@ export interface SolverInfo {
   label: string;
   description: string;
   dimension: number;
+  supports_brush?: boolean;
+  supports_presets?: boolean;
+  is_steady?: boolean;
+  default_substeps?: number;
   width: number;
   height: number;
   fields: FieldSpec[];
@@ -39,6 +53,11 @@ export interface SolverInfo {
 export interface SolverParams {
   u_inlet?: number;
   viscosity?: number;
+  smagorinsky_cs?: number;
+  vorticity_eps?: number;
+  pressure_iters?: number;
+  n_panels?: number;
+  streamline_count?: number;
   smoke_lines?: number;
   preset?: PresetId;
   naca_code?: string;
@@ -60,6 +79,7 @@ export interface HelloMessage {
   protocol_version: number;
   stage?: number;
   runtime: RuntimeInfo;
+  available_solvers?: SolverCatalogItem[];
   solver: SolverInfo;
   state: SessionState;
 }
@@ -84,10 +104,20 @@ export interface TelemetryMessage {
     tau?: number;
     mach_lattice?: number;
     max_speed?: number;
+    max_nu_t?: number;
+    max_div?: number;
+    cl?: number;
+    cl_pressure?: number;
+    cm_c4?: number;
+    cp_min?: number;
+    cp_max?: number;
+    n_panels?: number;
+    cp_upper?: Array<[number, number]>;
+    cp_lower?: Array<[number, number]>;
     solid_cells?: number;
     char_length?: number;
     cells?: number;
-    [key: string]: number | undefined;
+    [key: string]: unknown;
   };
 }
 
@@ -102,6 +132,7 @@ export interface ProbeData {
   vorticity: number;
   pressure: number;
   smoke?: number;
+  nu_t?: number;
 }
 
 export interface BinaryFrame {

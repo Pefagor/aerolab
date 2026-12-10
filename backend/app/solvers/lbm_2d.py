@@ -1,4 +1,4 @@
-"""2D Lattice Boltzmann Method (D2Q9 BGK) solver accelerated on Taichi GPU.
+"""2D Lattice Boltzmann Method (D2Q9 BGK & Smagorinsky LES) solver on Taichi GPU.
 
 NOTE: Do NOT add `from __future__ import annotations` to this file — Taichi
 inspects live type objects in `@ti.kernel` / `@ti.func` annotations.
@@ -32,6 +32,7 @@ _W = (
 )
 _OPP = (0, 3, 4, 1, 2, 7, 8, 5, 6)
 _REFL_Y = (0, 1, 4, 3, 2, 8, 7, 6, 5)
+_SQRT2_18 = 18.0 * 1.41421356237
 
 
 @ti.func
@@ -50,12 +51,14 @@ def _init_lbm_kernel(
     uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     smoke_a: ti.types.ndarray(dtype=ti.f32, ndim=2),
     smoke_b: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    nu_t_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
     nx: ti.i32,
     ny: ti.i32,
     u_in: ti.f32,
 ):
     for i, j in rho_buf:
+        nu_t_buf[i, j] = 0.0
         if obstacle_buf[i, j] != 0:
             rho_buf[i, j] = 1.0
             ux_buf[i, j] = 0.0
@@ -63,7 +66,9 @@ def _init_lbm_kernel(
             smoke_a[i, j] = 0.0
             smoke_b[i, j] = 0.0
             for q in ti.static(range(9)):
-                val = _feq_scalar(_W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, 0.0, 0.0)
+                val = _feq_scalar(
+                    _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, 0.0, 0.0
+                )
                 f_a[q, i, j] = val
                 f_b[q, i, j] = val
         else:
@@ -114,11 +119,12 @@ def _reconcile_obstacle_kernel(
             smoke_cur[i, j] = 0.0
             smoke_alt[i, j] = 0.0
             for q in ti.static(range(9)):
-                eq0 = _feq_scalar(_W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, 0.0, 0.0)
+                eq0 = _feq_scalar(
+                    _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, 0.0, 0.0
+                )
                 f_cur[q, i, j] = eq0
                 f_alt[q, i, j] = eq0
         elif was_solid and not is_solid:
-            # Initialize newly revealed fluid cell from neighboring fluid equilibrium
             rho_sum = 0.0
             ux_sum = 0.0
             uy_sum = 0.0
@@ -169,18 +175,24 @@ def _lbm_d2q9_step_kernel(
     rho_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    nu_t_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
     nx: ti.i32,
     ny: ti.i32,
-    omega_bgk: ti.f32,
+    tau0: ti.f32,
+    smagorinsky_cs: ti.f32,
     u_in: ti.f32,
 ):
-    """Fused pull-streaming + bounce-back + free-slip walls + Zou-He inlet/outlet + BGK collide."""
+    """Fused pull-streaming + bounce-back + free-slip + Zou-He inlet/outlet + BGK/LES collide."""
+    cs2 = smagorinsky_cs * smagorinsky_cs
+    use_les = smagorinsky_cs > 1e-6
+
     for i, j in rho_buf:
         if obstacle_buf[i, j] != 0:
             rho_buf[i, j] = 1.0
             ux_buf[i, j] = 0.0
             uy_buf[i, j] = 0.0
+            nu_t_buf[i, j] = 0.0
             continue
 
         # 1. Pull-stream from neighbors with obstacle bounce-back & top/bottom free-slip
@@ -190,7 +202,6 @@ def _lbm_d2q9_step_kernel(
             sj = j - _CY[q]
 
             if sj < 0 or sj >= ny:
-                # Top / bottom free-slip specular reflection
                 rq = _REFL_Y[q]
                 if 0 <= si < nx:
                     if obstacle_buf[si, j] != 0:
@@ -200,11 +211,9 @@ def _lbm_d2q9_step_kernel(
                 else:
                     loc[q] = f_src[rq, i, j]
             elif si < 0 or si >= nx:
-                # Inlet / outlet missing incoming populations (overwritten by Zou-He below)
                 loc[q] = f_src[q, i, j]
             else:
                 if obstacle_buf[si, sj] != 0:
-                    # Half-way bounce-back on solid obstacle surface
                     loc[q] = f_src[_OPP[q], i, j]
                 else:
                     loc[q] = f_src[q, si, sj]
@@ -217,7 +226,6 @@ def _lbm_d2q9_step_kernel(
                         _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, u_in, 0.0
                     )
             else:
-                # Exact Zou-He velocity inlet: ux = u_in, uy = 0
                 rho_in = (loc[0] + loc[2] + loc[4] + 2.0 * (loc[3] + loc[6] + loc[7])) / (
                     1.0 - u_in
                 )
@@ -234,7 +242,6 @@ def _lbm_d2q9_step_kernel(
                         _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, u_edge, 0.0
                     )
             else:
-                # Exact Zou-He open pressure outlet: rho = 1.0, uy extrapolated from nx - 2
                 uy_out = ti.min(0.20, ti.max(-0.20, uy_buf[nx - 2, j]))
                 ux_out = -1.0 + (loc[0] + loc[2] + loc[4] + 2.0 * (loc[1] + loc[5] + loc[8]))
                 ux_out = ti.min(0.26, ti.max(-0.10, ux_out))
@@ -259,7 +266,6 @@ def _lbm_d2q9_step_kernel(
         ux = ((loc[1] + loc[5] + loc[8]) - (loc[3] + loc[6] + loc[7])) * inv_rho
         uy = ((loc[2] + loc[5] + loc[6]) - (loc[4] + loc[7] + loc[8])) * inv_rho
 
-        # Low-Mach numerical stability guard for aggressive interactive sandbox edits
         speed2 = ux * ux + uy * uy
         max_u = 0.28
         if speed2 > max_u * max_u:
@@ -271,17 +277,39 @@ def _lbm_d2q9_step_kernel(
         ux_buf[i, j] = ux
         uy_buf[i, j] = uy
 
-        # 4. BGK collision (with subtle 4-cell sponge near right outlet to damp acoustic reflections)
-        eff_omega = omega_bgk
+        # 4. Compute equilibrium & optional local Smagorinsky LES relaxation time
+        feq_vec = ti.Vector([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        pi_xx = 0.0
+        pi_yy = 0.0
+        pi_xy = 0.0
+        for q in ti.static(range(9)):
+            cx_f = ti.cast(_CX[q], ti.f32)
+            cy_f = ti.cast(_CY[q], ti.f32)
+            feq_q = _feq_scalar(_W[q], cx_f, cy_f, rho_safe, ux, uy)
+            feq_vec[q] = feq_q
+            if use_les:
+                f_neq = loc[q] - feq_q
+                pi_xx += cx_f * cx_f * f_neq
+                pi_yy += cy_f * cy_f * f_neq
+                pi_xy += cx_f * cy_f * f_neq
+
+        tau_eff = tau0
+        if use_les:
+            pi_mag = ti.sqrt(pi_xx * pi_xx + pi_yy * pi_yy + 2.0 * pi_xy * pi_xy)
+            tau_eff = 0.5 * (tau0 + ti.sqrt(tau0 * tau0 + _SQRT2_18 * cs2 * pi_mag * inv_rho))
+            tau_eff = ti.max(0.503, tau_eff)
+            nu_t_buf[i, j] = (tau_eff - tau0) / 3.0
+        else:
+            nu_t_buf[i, j] = 0.0
+
+        eff_omega = 1.0 / tau_eff
+        # Subtle 4-cell sponge near right outlet to damp acoustic reflections
         if i >= nx - 5:
             sponge = ti.cast(i - (nx - 6), ti.f32) / 5.0
-            eff_omega = omega_bgk * (1.0 - 0.35 * sponge) + 1.0 * (0.35 * sponge)
+            eff_omega = eff_omega * (1.0 - 0.35 * sponge) + 1.0 * (0.35 * sponge)
 
         for q in ti.static(range(9)):
-            feq = _feq_scalar(
-                _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), rho_safe, ux, uy
-            )
-            f_dst[q, i, j] = loc[q] + eff_omega * (feq - loc[q])
+            f_dst[q, i, j] = loc[q] + eff_omega * (feq_vec[q] - loc[q])
 
 
 @ti.kernel
@@ -302,10 +330,8 @@ def _advect_smoke_kernel(
             smoke_dst[i, j] = 0.0
             continue
 
-        # Inject crisp horizontal smoke rake ribbons at inlet
         if i <= 2:
             y_frac = (ti.cast(j, ti.f32) + 0.5) / ti.cast(ny, ti.f32)
-            # Map [0.08, 0.92] across `smoke_lines` emitters
             s_val = 0.0
             if smoke_lines <= 1:
                 s_val = ti.exp(-((y_frac - 0.5) / 0.12) ** 2)
@@ -319,7 +345,6 @@ def _advect_smoke_kernel(
             smoke_dst[i, j] = s_val
             continue
 
-        # Backtrace along LBM velocity field
         bx = ti.cast(i, ti.f32) - ux_buf[i, j] * dt_scale
         by = ti.cast(j, ti.f32) - uy_buf[i, j] * dt_scale
         bx = ti.min(ti.cast(nx - 2, ti.f32), ti.max(0.0, bx))
@@ -330,7 +355,6 @@ def _advect_smoke_kernel(
         fx = bx - ti.cast(i0, ti.f32)
         fy = by - ti.cast(j0, ti.f32)
 
-        # Bilinear sample (zero weight on solid corners prevents dye leaking through walls)
         v00 = smoke_src[i0, j0] if obstacle_buf[i0, j0] == 0 else 0.0
         v10 = smoke_src[i0 + 1, j0] if obstacle_buf[i0 + 1, j0] == 0 else 0.0
         v01 = smoke_src[i0, j0 + 1] if obstacle_buf[i0, j0 + 1] == 0 else 0.0
@@ -368,12 +392,10 @@ def _extract_field_kernel(
 
         if obstacle_buf[i, j] == 0:
             if field_id == 0:
-                # Velocity magnitude |V|
                 ux = ux_buf[i, j]
                 uy = uy_buf[i, j]
                 val = ti.sqrt(ux * ux + uy * uy)
             elif field_id == 1:
-                # Vorticity curl: dv/dx - du/dy via central differences
                 if 0 < i < nx - 1 and 0 < j < ny - 1:
                     if (
                         obstacle_buf[i + 1, j] == 0
@@ -385,10 +407,8 @@ def _extract_field_kernel(
                         du_dy = 0.5 * (ux_buf[i, j + 1] - ux_buf[i, j - 1])
                         val = dv_dx - du_dy
             elif field_id == 2:
-                # Pressure perturbation delta_p = c_s^2 * (rho - 1.0)
                 val = (rho_buf[i, j] - 1.0) / 3.0
             else:
-                # Passive smoke concentration
                 val = smoke_buf[i, j]
 
         out_f32[row, col] = val
@@ -398,17 +418,20 @@ def _extract_field_kernel(
 
 
 @ti.kernel
-def _compute_max_speed_kernel(
+def _compute_lbm_stats_kernel(
     ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    nu_t_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
-    out_max: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    out_stats: ti.types.ndarray(dtype=ti.f32, ndim=1),
 ):
-    out_max[0] = 0.0
+    out_stats[0] = 0.0
+    out_stats[1] = 0.0
     for i, j in ux_buf:
         if obstacle_buf[i, j] == 0:
             s = ti.sqrt(ux_buf[i, j] * ux_buf[i, j] + uy_buf[i, j] * uy_buf[i, j])
-            ti.atomic_max(out_max[0], s)
+            ti.atomic_max(out_stats[0], s)
+            ti.atomic_max(out_stats[1], nu_t_buf[i, j])
 
 
 class Lbm2DSolver(BaseSolver):
@@ -417,10 +440,14 @@ class Lbm2DSolver(BaseSolver):
     name = "lbm_2d"
     label = "2D LBM (D2Q9 BGK)"
     description = (
-        "Метод решёточных уравнений Больцмана D2Q9 (BGK) на GPU: вход Zou–He, "
-        "открытый выход, bounce-back на препятствиях и пассивный перенос дыма."
+        "Классический метод решёточных уравнений Больцмана D2Q9 (BGK) на GPU: "
+        "вход Zou–He, открытый выход, bounce-back и перенос дыма. Оптимален для Re 50–400."
     )
     dimension = 2
+    supports_brush = True
+    supports_presets = True
+    default_substeps = 8
+
     supported_fields = (
         FieldSpec(
             name="vorticity",
@@ -456,13 +483,24 @@ class Lbm2DSolver(BaseSolver):
         ),
     )
 
-    def __init__(self, width: int = 384, height: int = 192) -> None:
+    def __init__(
+        self,
+        width: int = 384,
+        height: int = 192,
+        *,
+        use_les: bool = False,
+        smagorinsky_cs: float = 0.16,
+    ) -> None:
         init_taichi()
         super().__init__(width=width, height=height)
 
-        # Physical lattice parameters (default gives Re ~ 160 behind cylinder -> crisp Kármán street)
-        self._u_inlet: float = 0.085
-        self._viscosity: float = 0.020
+        self._use_les: bool = bool(use_les)
+        self._smagorinsky_cs: float = float(smagorinsky_cs) if use_les else 0.0
+
+        # LES allows much lower molecular viscosity (higher Re) cleanly
+        self._u_inlet: float = 0.095 if use_les else 0.085
+        self._viscosity: float = 0.003 if use_les else 0.020
+        self._min_viscosity: float = 0.0005 if use_les else 0.005
         self._smoke_lines: int = 9
 
         self._preset_cfg = PresetConfig(
@@ -476,21 +514,20 @@ class Lbm2DSolver(BaseSolver):
         self._char_length: float = 0.22 * height
         self._solid_cells: int = 0
 
-        # Ping-pong indices
         self._f_idx: int = 0
         self._smoke_idx: int = 0
 
-        # GPU buffers
         self._f_bufs: list[Any] = []
         self._smoke_bufs: list[Any] = []
         self._rho_nd: Any = None
         self._ux_nd: Any = None
         self._uy_nd: Any = None
+        self._nu_t_nd: Any = None
         self._obs_nd: Any = None
         self._obs_prev_nd: Any = None
         self._out_f32_nd: Any = None
         self._out_q_nd: Any = None
-        self._max_speed_nd: Any = None
+        self._stats_nd: Any = None
 
         self._obstacle_np: np.ndarray = np.zeros((height, width), dtype=np.uint8)
         self._allocate_buffers(width, height)
@@ -512,21 +549,19 @@ class Lbm2DSolver(BaseSolver):
         self._rho_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._ux_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._uy_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
+        self._nu_t_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._obs_nd = ti.ndarray(dtype=ti.i32, shape=(nx, ny))
         self._obs_prev_nd = ti.ndarray(dtype=ti.i32, shape=(nx, ny))
 
-        # Display-oriented (height, width) export buffers
         self._out_f32_nd = ti.ndarray(dtype=ti.f32, shape=(ny, nx))
         self._out_q_nd = ti.ndarray(dtype=ti.i32, shape=(ny, nx))
-        self._max_speed_nd = ti.ndarray(dtype=ti.f32, shape=(1,))
+        self._stats_nd = ti.ndarray(dtype=ti.f32, shape=(2,))
 
         self._f_idx = 0
         self._smoke_idx = 0
 
     def _upload_obstacle_mask(self, mask: np.ndarray, *, reconcile: bool) -> None:
-        """Upload display-oriented (height, width) mask into physics-oriented (nx, ny) GPU buffer."""
         clean = (np.asarray(mask, dtype=np.uint8) > 0).astype(np.uint8)
-        # Keep inlet/outlet/wall margins strictly fluid
         clean[:, :4] = 0
         clean[:, -4:] = 0
         clean[:2, :] = 0
@@ -570,6 +605,7 @@ class Lbm2DSolver(BaseSolver):
             self._uy_nd,
             self._smoke_bufs[0],
             self._smoke_bufs[1],
+            self._nu_t_nd,
             self._obs_nd,
             self.width,
             self.height,
@@ -578,7 +614,6 @@ class Lbm2DSolver(BaseSolver):
         ti.sync()
 
     def apply_preset(self, config: PresetConfig, *, reset_flow: bool = False) -> None:
-        """Apply a geometric preset (cylinder, NACA airfoil, square, wedge, empty)."""
         self._preset_cfg = config
         mask, char_len = build_preset_mask(self.width, self.height, config)
         self._char_length = char_len
@@ -587,6 +622,9 @@ class Lbm2DSolver(BaseSolver):
             self._init_flow_fields()
         else:
             self._upload_obstacle_mask(mask, reconcile=True)
+
+    def get_preset_config(self) -> PresetConfig:
+        return self._preset_cfg
 
     def paint_stroke(
         self,
@@ -598,11 +636,9 @@ class Lbm2DSolver(BaseSolver):
         radius: float,
         erase: bool = False,
     ) -> np.ndarray:
-        """Interactively paint or erase a capsule stroke on the obstacle mask."""
         updated = self._obstacle_np.copy()
         apply_brush_stroke(updated, x0=x0, y0=y0, x1=x1, y1=y1, radius=radius, erase=erase)
         self._upload_obstacle_mask(updated, reconcile=True)
-        # Re-estimate characteristic vertical span from solid cells if present
         if self._solid_cells > 0:
             ys = np.where(self._obstacle_np.any(axis=1))[0]
             if len(ys) > 0:
@@ -650,14 +686,17 @@ class Lbm2DSolver(BaseSolver):
         if "u_inlet" in params:
             self._u_inlet = float(np.clip(float(params["u_inlet"]), 0.015, 0.14))
         if "viscosity" in params:
-            # Keep tau >= 0.515 so pure BGK remains stable in sandbox mode
-            self._viscosity = float(np.clip(float(params["viscosity"]), 0.005, 0.08))
+            self._viscosity = float(
+                np.clip(float(params["viscosity"]), self._min_viscosity, 0.08)
+            )
         if "smoke_lines" in params:
             self._smoke_lines = int(np.clip(int(params["smoke_lines"]), 1, 19))
+        if self._use_les and "smagorinsky_cs" in params:
+            self._smagorinsky_cs = float(np.clip(float(params["smagorinsky_cs"]), 0.04, 0.35))
         return self.get_params()
 
     def get_params(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "u_inlet": round(self._u_inlet, 4),
             "viscosity": round(self._viscosity, 4),
             "smoke_lines": self._smoke_lines,
@@ -666,10 +705,14 @@ class Lbm2DSolver(BaseSolver):
             "aoa_deg": round(self._preset_cfg.aoa_deg, 1),
             "size_ratio": round(self._preset_cfg.size_ratio, 3),
         }
+        if self._use_les:
+            out["smagorinsky_cs"] = round(self._smagorinsky_cs, 3)
+        return out
 
     def step(self, substeps: int = 8) -> float:
         substeps = max(1, min(40, int(substeps)))
-        omega_bgk = 1.0 / self.tau
+        tau0 = self.tau
+        cs = self._smagorinsky_cs if self._use_les else 0.0
 
         t0 = time.perf_counter()
         for _ in range(substeps):
@@ -681,17 +724,17 @@ class Lbm2DSolver(BaseSolver):
                 self._rho_nd,
                 self._ux_nd,
                 self._uy_nd,
+                self._nu_t_nd,
                 self._obs_nd,
                 self.width,
                 self.height,
-                omega_bgk,
+                tau0,
+                cs,
                 self._u_inlet,
             )
             self._f_idx = 1 - self._f_idx
             self.step_count += 1
 
-        # Advect passive wind-tunnel smoke dye once per batch (dt_scale = substeps) or sub-stepped
-        # Sub-stepping smoke every 2 LBM steps keeps advection strictly Courant-safe (u*dt < 0.3)
         smoke_iters = max(1, (substeps + 1) // 2)
         dt_smoke = float(substeps) / float(smoke_iters)
         for _ in range(smoke_iters):
@@ -717,7 +760,7 @@ class Lbm2DSolver(BaseSolver):
         u = max(0.02, self._u_inlet)
         if field_name == "vorticity":
             spec = self.supported_fields[0]
-            vmax = max(0.008, 0.26 * u)
+            vmax = max(0.008, (0.34 if self._use_les else 0.26) * u)
             return spec, -vmax, vmax
         if field_name == "pressure":
             spec = self.supported_fields[2]
@@ -770,14 +813,20 @@ class Lbm2DSolver(BaseSolver):
         )
 
     def get_metrics(self) -> dict[str, Any]:
-        _compute_max_speed_kernel(self._ux_nd, self._uy_nd, self._obs_nd, self._max_speed_nd)
+        _compute_lbm_stats_kernel(
+            self._ux_nd, self._uy_nd, self._nu_t_nd, self._obs_nd, self._stats_nd
+        )
         ti.sync()
-        max_u = float(self._max_speed_nd[0])
+        max_u = float(self._stats_nd[0])
+        max_nu_t = float(self._stats_nd[1])
         if not math.isfinite(max_u):
             max_u = 0.0
+        if not math.isfinite(max_nu_t):
+            max_nu_t = 0.0
+
         reynolds = (self._u_inlet * self._char_length) / max(self._viscosity, 1e-6)
         mach_lattice = self._u_inlet * math.sqrt(3.0)
-        return {
+        metrics: dict[str, Any] = {
             "reynolds": round(reynolds, 1),
             "tau": round(self.tau, 4),
             "mach_lattice": round(mach_lattice, 3),
@@ -786,6 +835,9 @@ class Lbm2DSolver(BaseSolver):
             "char_length": round(self._char_length, 1),
             "cells": self.width * self.height,
         }
+        if self._use_les:
+            metrics["max_nu_t"] = round(max_nu_t, 5)
+        return metrics
 
     def probe(self, x: int, y: int) -> dict[str, Any]:
         col = int(np.clip(x, 0, self.width - 1))
@@ -808,7 +860,7 @@ class Lbm2DSolver(BaseSolver):
                 float(self._ux_nd[col, j + 1]) - float(self._ux_nd[col, j - 1])
             )
 
-        return {
+        res: dict[str, Any] = {
             "x": col,
             "y": row,
             "phys_y": j,
@@ -820,3 +872,21 @@ class Lbm2DSolver(BaseSolver):
             "pressure": round(pressure, 5),
             "smoke": round(smoke, 3),
         }
+        if self._use_les:
+            res["nu_t"] = round(float(self._nu_t_nd[col, j]), 5)
+        return res
+
+
+class LbmLes2DSolver(Lbm2DSolver):
+    """2D LBM D2Q9 solver with local Smagorinsky Large Eddy Simulation (LES)."""
+
+    name = "lbm_les_2d"
+    label = "2D LBM + Smagorinsky LES"
+    description = (
+        "D2Q9 LBM с подсеточной моделью турбулентности Смагоринского (LES): "
+        "локальная турбулентная вязкость ν_t по тензору неравновесных напряжений. "
+        "Устойчив при высоких Re (до 5 000+)."
+    )
+
+    def __init__(self, width: int = 384, height: int = 192) -> None:
+        super().__init__(width=width, height=height, use_les=True, smagorinsky_cs=0.16)

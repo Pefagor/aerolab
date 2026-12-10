@@ -17,23 +17,21 @@ from fastapi.staticfiles import StaticFiles
 from app.geometry.shapes_2d import PresetConfig, parse_naca4_code
 from app.protocol import encode_field_u8, encode_obstacle_u8
 from app.runtime import RuntimeInfo, get_runtime_info, init_taichi
-from app.solvers import BaseSolver, DemoGpuSolver, Lbm2DSolver
+from app.solvers import (
+    BaseSolver,
+    Lbm2DSolver,
+    Panel2DSolver,
+    StableFluids2DSolver,
+    create_solver,
+    list_available_solvers,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
 
-def _build_solver(name: str, width: int = 384, height: int = 192) -> BaseSolver:
-    if name == "demo_gpu":
-        return DemoGpuSolver(width=width, height=height)
-    solver = Lbm2DSolver(width=width, height=height)
-    # Pre-warm Metal shaders & seed initial boundary layer
-    solver.step(substeps=12)
-    return solver
-
-
 class SimulationSession:
-    """Per-connection simulation controller wrapping a solver instance."""
+    """Per-connection simulation controller wrapping a swappable solver instance."""
 
     def __init__(self, solver: BaseSolver, runtime: RuntimeInfo) -> None:
         self.solver = solver
@@ -41,11 +39,51 @@ class SimulationSession:
         self.active_field: str = solver.supported_fields[0].name
         self.paused: bool = False
         self.target_fps: int = 60
-        self.substeps: int = 8 if isinstance(solver, Lbm2DSolver) else 1
+        self.substeps: int = solver.default_substeps
         self.seq: int = 0
         self.lock = asyncio.Lock()
         self.needs_obstacle_sync: bool = True
         self.needs_single_frame: bool = True
+        self.needs_telemetry_push: bool = True
+        self.has_custom_brush: bool = False
+
+    def switch_solver(self, new_name: str) -> None:
+        """Swap the active solver while preserving grid size, preset, and custom mask."""
+        if new_name == self.solver.name:
+            return
+
+        old_solver = self.solver
+        old_w, old_h = old_solver.width, old_solver.height
+        old_mask = old_solver.get_obstacle_mask().copy()
+        old_preset = (
+            old_solver.get_preset_config()
+            if hasattr(old_solver, "get_preset_config")
+            else PresetConfig()
+        )
+        old_field = self.active_field
+
+        new_solver = create_solver(new_name, width=old_w, height=old_h)
+
+        # Preserve geometry preset across all 4 solvers so users can directly compare methods
+        if isinstance(new_solver, (Lbm2DSolver, StableFluids2DSolver, Panel2DSolver)):
+            new_solver.apply_preset(old_preset, reset_flow=True)
+
+        # Preserve freehand brush obstacles when switching between grid-based solvers
+        if self.has_custom_brush and new_solver.supports_brush and old_solver.supports_brush:
+            new_solver.set_obstacle(old_mask)
+
+        self.solver = new_solver
+        self.substeps = new_solver.default_substeps
+
+        valid_fields = {f.name for f in new_solver.supported_fields}
+        if old_field in valid_fields:
+            self.active_field = old_field
+        else:
+            self.active_field = new_solver.supported_fields[0].name
+
+        self.needs_obstacle_sync = True
+        self.needs_single_frame = True
+        self.needs_telemetry_push = True
 
     def build_state_payload(self) -> dict[str, Any]:
         return {
@@ -60,7 +98,7 @@ class SimulationSession:
         return {
             "type": "hello",
             "protocol_version": 1,
-            "stage": 2,
+            "stage": 3,
             "runtime": {
                 "arch": self.runtime.arch,
                 "device_label": self.runtime.device_label,
@@ -69,6 +107,7 @@ class SimulationSession:
                 "python_version": self.runtime.python_version,
                 "machine": self.runtime.machine,
             },
+            "available_solvers": list_available_solvers(),
             "solver": self.solver.get_info(),
             "state": self.build_state_payload(),
         }
@@ -81,12 +120,12 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
     async def lifespan(app: FastAPI):
         runtime = init_taichi()
         app.state.runtime = runtime
-        app.state.default_solver = _build_solver(default_solver_name, width=384, height=192)
+        app.state.default_solver = create_solver(default_solver_name, width=384, height=192)
         yield
 
     app = FastAPI(
         title="AeroLab Simulation Server",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
 
@@ -109,7 +148,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         solver: BaseSolver | None = getattr(app.state, "default_solver", None)
         return {
             "status": "ok",
-            "stage": 2,
+            "stage": 3,
             "runtime": {
                 "arch": runtime.arch,
                 "device_label": runtime.device_label,
@@ -118,6 +157,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                 "python_version": runtime.python_version,
                 "machine": runtime.machine,
             },
+            "available_solvers": list_available_solvers(),
             "solver": solver.get_info() if solver else None,
         }
 
@@ -125,7 +165,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
     async def simulation_ws(websocket: WebSocket) -> None:
         await websocket.accept()
         runtime = getattr(app.state, "runtime", None) or get_runtime_info()
-        solver: BaseSolver = getattr(app.state, "default_solver", None) or _build_solver(
+        solver: BaseSolver = getattr(app.state, "default_solver", None) or create_solver(
             default_solver_name, width=384, height=192
         )
         session = SimulationSession(solver=solver, runtime=runtime)
@@ -163,6 +203,29 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             await websocket.send_bytes(payload)
             return len(payload), encode_ms
 
+        async def send_telemetry_now(
+            server_fps: float,
+            compute_ms: float,
+            encode_ms: float,
+            frame_bytes: int,
+        ) -> None:
+            metrics = session.solver.get_metrics()
+            await websocket.send_json(
+                {
+                    "type": "telemetry",
+                    "step": session.solver.step_count,
+                    "grid": [session.solver.width, session.solver.height],
+                    "paused": session.paused,
+                    "active_field": session.active_field,
+                    "server_fps": round(server_fps, 1),
+                    "compute_ms": round(compute_ms, 3),
+                    "encode_ms": round(encode_ms, 3),
+                    "frame_bytes": frame_bytes,
+                    "metrics": metrics,
+                }
+            )
+            session.needs_telemetry_push = False
+
         async def receiver_loop() -> None:
             while True:
                 raw_text = await websocket.receive_text()
@@ -192,7 +255,13 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     continue
 
                 async with session.lock:
-                    if msg_type == "set_params":
+                    if msg_type == "set_solver":
+                        target = str(msg.get("solver", "lbm_2d"))
+                        session.switch_solver(target)
+                        app.state.default_solver = session.solver
+                        await websocket.send_json(session.build_hello())
+
+                    elif msg_type == "set_params":
                         params = msg.get("params") or {}
                         if "paused" in params:
                             session.paused = bool(params["paused"])
@@ -213,6 +282,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             if session.paused:
                                 session.solver.step(substeps=1)
                         session.needs_single_frame = True
+                        session.needs_telemetry_push = True
                         await websocket.send_json(
                             {
                                 "type": "state_ack",
@@ -221,7 +291,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                         )
 
                     elif msg_type == "brush":
-                        if isinstance(session.solver, Lbm2DSolver):
+                        if isinstance(session.solver, (Lbm2DSolver, StableFluids2DSolver)):
                             session.solver.paint_stroke(
                                 x0=float(msg.get("x0", 0.0)),
                                 y0=float(msg.get("y0", 0.0)),
@@ -230,11 +300,15 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                 radius=float(msg.get("radius", 6.0)),
                                 erase=bool(msg.get("erase", False)),
                             )
+                            session.has_custom_brush = True
                             session.needs_obstacle_sync = True
                             session.needs_single_frame = True
 
                     elif msg_type == "set_preset":
-                        if isinstance(session.solver, Lbm2DSolver):
+                        if isinstance(
+                            session.solver,
+                            (Lbm2DSolver, StableFluids2DSolver, Panel2DSolver),
+                        ):
                             cur = session.solver.get_params()
                             raw_code = str(msg.get("naca_code", cur.get("naca_code", "2412")))
                             _, _, _, clean_code = parse_naca4_code(raw_code)
@@ -248,8 +322,10 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             )
                             reset_flow = bool(msg.get("reset_flow", False))
                             session.solver.apply_preset(cfg, reset_flow=reset_flow)
+                            session.has_custom_brush = False
                             session.needs_obstacle_sync = True
                             session.needs_single_frame = True
+                            session.needs_telemetry_push = True
                             await websocket.send_json(
                                 {
                                     "type": "state_ack",
@@ -258,10 +334,12 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             )
 
                     elif msg_type == "clear_obstacles":
-                        if isinstance(session.solver, Lbm2DSolver):
+                        if isinstance(session.solver, (Lbm2DSolver, StableFluids2DSolver)):
                             session.solver.clear_obstacles()
+                            session.has_custom_brush = False
                             session.needs_obstacle_sync = True
                             session.needs_single_frame = True
+                            session.needs_telemetry_push = True
                             await websocket.send_json(
                                 {
                                     "type": "state_ack",
@@ -273,20 +351,24 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                         width = int(msg.get("width", session.solver.width))
                         height = int(msg.get("height", session.solver.height))
                         session.solver.resize(width, height)
+                        session.has_custom_brush = False
                         session.needs_obstacle_sync = True
                         session.needs_single_frame = True
+                        session.needs_telemetry_push = True
                         await websocket.send_json(session.build_hello())
 
                     elif msg_type == "reset":
                         session.solver.reset()
                         session.needs_obstacle_sync = True
                         session.needs_single_frame = True
+                        session.needs_telemetry_push = True
 
                     elif msg_type == "step_once":
                         session.paused = True
                         compute_ms = session.solver.step(substeps=session.substeps)
                         await send_obstacle_if_needed()
-                        await send_current_field(compute_ms)
+                        n_bytes, enc_ms = await send_current_field(compute_ms)
+                        await send_telemetry_now(0.0, compute_ms, enc_ms, n_bytes)
 
         async def streamer_loop() -> None:
             last_telemetry_ts = time.perf_counter()
@@ -294,26 +376,51 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             compute_ms_acc = 0.0
             encode_ms_acc = 0.0
             last_frame_bytes = 0
+            last_compute_ms = 0.0
+            last_encode_ms = 0.0
 
             while True:
                 loop_start = time.perf_counter()
                 did_send = False
                 compute_ms = 0.0
                 encode_ms = 0.0
+                is_steady = False
 
                 async with session.lock:
+                    is_steady = session.solver.is_steady
                     if session.needs_obstacle_sync:
                         await send_obstacle_if_needed()
 
-                    if not session.paused:
+                    if is_steady:
+                        if session.needs_single_frame:
+                            compute_ms = session.solver.step(substeps=1)
+                            last_frame_bytes, encode_ms = await send_current_field(compute_ms)
+                            last_compute_ms = compute_ms
+                            last_encode_ms = encode_ms
+                            session.needs_single_frame = False
+                            session.needs_telemetry_push = True
+                            did_send = True
+                    elif not session.paused:
                         compute_ms = session.solver.step(substeps=session.substeps)
                         last_frame_bytes, encode_ms = await send_current_field(compute_ms)
+                        last_compute_ms = compute_ms
+                        last_encode_ms = encode_ms
                         session.needs_single_frame = False
                         did_send = True
                     elif session.needs_single_frame:
                         last_frame_bytes, encode_ms = await send_current_field(0.0)
+                        last_encode_ms = encode_ms
                         session.needs_single_frame = False
                         did_send = True
+
+                    if session.needs_telemetry_push:
+                        await send_telemetry_now(
+                            0.0 if (is_steady or session.paused) else float(session.target_fps),
+                            last_compute_ms,
+                            last_encode_ms,
+                            last_frame_bytes,
+                        )
+                        last_telemetry_ts = time.perf_counter()
 
                 if did_send:
                     frames_in_window += 1
@@ -324,35 +431,27 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                 elapsed_tel = now - last_telemetry_ts
                 if elapsed_tel >= 0.25:
                     denom = max(frames_in_window, 1)
-                    server_fps = frames_in_window / elapsed_tel if not session.paused else 0.0
-                    avg_compute = compute_ms_acc / denom
-                    avg_encode = encode_ms_acc / denom
-                    async with session.lock:
-                        metrics = session.solver.get_metrics()
-                        step_count = session.solver.step_count
-                        grid = [session.solver.width, session.solver.height]
-                    await websocket.send_json(
-                        {
-                            "type": "telemetry",
-                            "step": step_count,
-                            "grid": grid,
-                            "paused": session.paused,
-                            "active_field": session.active_field,
-                            "server_fps": round(server_fps, 1),
-                            "compute_ms": round(avg_compute, 3),
-                            "encode_ms": round(avg_encode, 3),
-                            "frame_bytes": last_frame_bytes,
-                            "metrics": metrics,
-                        }
+                    server_fps = (
+                        frames_in_window / elapsed_tel
+                        if (not session.paused and not is_steady)
+                        else 0.0
                     )
+                    avg_compute = (
+                        last_compute_ms if is_steady else (compute_ms_acc / denom)
+                    )
+                    avg_encode = last_encode_ms if is_steady else (encode_ms_acc / denom)
+                    async with session.lock:
+                        await send_telemetry_now(
+                            server_fps, avg_compute, avg_encode, last_frame_bytes
+                        )
                     last_telemetry_ts = now
                     frames_in_window = 0
                     compute_ms_acc = 0.0
                     encode_ms_acc = 0.0
 
                 frame_budget = 1.0 / max(session.target_fps, 10)
-                if session.paused:
-                    await asyncio.sleep(0.03)
+                if session.paused or is_steady:
+                    await asyncio.sleep(0.025)
                 else:
                     sleep_for = frame_budget - (time.perf_counter() - loop_start)
                     if sleep_for > 0.0005:
@@ -384,7 +483,6 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     with suppress(asyncio.CancelledError):
                         await task
 
-    # Serve compiled frontend bundle when available (for unified `python run.py` launch)
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")

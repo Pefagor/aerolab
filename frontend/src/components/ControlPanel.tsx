@@ -4,11 +4,13 @@ import type {
   PresetId,
   RuntimeInfo,
   SessionState,
+  SolverCatalogItem,
   SolverInfo,
   TelemetryMessage,
 } from "../api/types";
 import type { PresetUpdatePayload } from "../api/wsClient";
 import { COLORMAP_LIST } from "../viewport2d/colormaps";
+import { CpChart } from "./CpChart";
 
 const GRID_PRESETS: Array<{ label: string; width: number; height: number }> = [
   { label: "256×128", width: 256, height: 128 },
@@ -27,6 +29,7 @@ const GEOMETRY_PRESETS: Array<{ id: PresetId; label: string }> = [
 const NACA_QUICK_CODES = ["0012", "2412", "4412", "0018"];
 
 interface ControlPanelProps {
+  availableSolvers: SolverCatalogItem[];
   solver: SolverInfo | null;
   runtime: RuntimeInfo | null;
   sessionState: SessionState;
@@ -34,6 +37,7 @@ interface ControlPanelProps {
   colormapId: ColormapId;
   smoothRendering: boolean;
   showObstacle: boolean;
+  onSelectSolver: (solverName: string) => void;
   onSelectField: (fieldName: string) => void;
   onSelectColormap: (id: ColormapId) => void;
   onSelectPreset: (payload: PresetUpdatePayload) => void;
@@ -45,7 +49,7 @@ interface ControlPanelProps {
 
 function SectionHeading({ title, note }: { title: string; note?: string }) {
   return (
-    <div className="mb-2 flex items-baseline justify-between">
+    <div className="mb-1.5 flex items-baseline justify-between">
       <h2
         className="text-[11px] font-semibold uppercase tracking-wide"
         style={{ color: "var(--text-secondary)" }}
@@ -53,7 +57,10 @@ function SectionHeading({ title, note }: { title: string; note?: string }) {
         {title}
       </h2>
       {note && (
-        <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+        <span
+          className="font-mono-tabular text-[10px]"
+          style={{ color: "var(--text-muted)" }}
+        >
           {note}
         </span>
       )}
@@ -62,6 +69,7 @@ function SectionHeading({ title, note }: { title: string; note?: string }) {
 }
 
 export function ControlPanel({
+  availableSolvers,
   solver,
   runtime,
   sessionState,
@@ -69,6 +77,7 @@ export function ControlPanel({
   colormapId,
   smoothRendering,
   showObstacle,
+  onSelectSolver,
   onSelectField,
   onSelectColormap,
   onSelectPreset,
@@ -78,16 +87,27 @@ export function ControlPanel({
   onToggleObstacle,
 }: ControlPanelProps) {
   const { params } = sessionState;
+  const solverName = solver?.name ?? "lbm_2d";
+  const isLbm = solverName === "lbm_2d" || solverName === "lbm_les_2d";
+  const isLes = solverName === "lbm_les_2d";
+  const isStable = solverName === "stable_2d";
+  const isPanel = solverName === "panel_2d";
+
   const activeWidth = solver?.width ?? 384;
   const activeHeight = solver?.height ?? 192;
 
-  const activePreset = (params.preset ?? "cylinder") as PresetId;
+  const activePreset = (params.preset ?? (isPanel ? "naca" : "cylinder")) as PresetId;
   const nacaCode = String(params.naca_code ?? "2412");
   const aoaDeg = Number(params.aoa_deg ?? 0);
   const sizeRatio = Number(params.size_ratio ?? 0.22);
 
-  const uInlet = Number(params.u_inlet ?? 0.085);
-  const viscosity = Number(params.viscosity ?? 0.02);
+  const uInlet = Number(params.u_inlet ?? (isStable ? 1.4 : isPanel ? 1.0 : 0.085));
+  const viscosity = Number(params.viscosity ?? (isLes ? 0.003 : 0.02));
+  const smagCs = Number(params.smagorinsky_cs ?? 0.16);
+  const vortEps = Number(params.vorticity_eps ?? 0.35);
+  const pressIters = Number(params.pressure_iters ?? 36);
+  const nPanels = Number(params.n_panels ?? 96);
+  const streamCount = Number(params.streamline_count ?? 22);
   const smokeLines = Number(params.smoke_lines ?? 9);
 
   const [customNaca, setCustomNaca] = useState<string>("");
@@ -102,20 +122,132 @@ export function ControlPanel({
     });
   };
 
-  const reynolds = telemetry?.metrics?.reynolds;
-  const tau = telemetry?.metrics?.tau;
-  const maxSpeed = telemetry?.metrics?.max_speed;
-  const solidCells = telemetry?.metrics?.solid_cells;
+  const metrics = telemetry?.metrics;
+  const reynolds = metrics?.reynolds;
+  const tau = metrics?.tau;
+  const maxNuT = metrics?.max_nu_t;
+  const maxSpeed = metrics?.max_speed;
+  const maxDiv = metrics?.max_div;
+  const solidCells = metrics?.solid_cells;
+
+  const visiblePresets = isPanel
+    ? GEOMETRY_PRESETS.filter((p) => p.id !== "empty")
+    : GEOMETRY_PRESETS;
+
+  const diagnosticRows: Array<[string, string]> = isPanel
+    ? [
+        ["Метод", "Hess–Smith (Kutta)"],
+        ["Панелей", String(metrics?.n_panels ?? nPanels)],
+        [
+          "Cl (K–J / ∫Cp)",
+          metrics?.cl !== undefined && metrics?.cl_pressure !== undefined
+            ? `${metrics.cl.toFixed(3)} / ${metrics.cl_pressure.toFixed(3)}`
+            : "—",
+        ],
+        [
+          "Cp min / max",
+          metrics?.cp_min !== undefined && metrics?.cp_max !== undefined
+            ? `${metrics.cp_min.toFixed(2)} / ${metrics.cp_max.toFixed(2)}`
+            : "—",
+        ],
+        [
+          "Расчёт поля",
+          telemetry ? `${telemetry.compute_ms.toFixed(2)} мс` : "—",
+        ],
+      ]
+    : isStable
+      ? [
+          ["Бэкенд", runtime ? `${runtime.arch.toUpperCase()} · Taichi` : "—"],
+          ["Макс. |u|", maxSpeed !== undefined ? `${maxSpeed.toFixed(3)} яч/шаг` : "—"],
+          ["Макс. |∇·u|", maxDiv !== undefined ? maxDiv.toExponential(1) : "—"],
+          ["Ячеек тела", solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—"],
+          [
+            "Кадр / Код.",
+            telemetry
+              ? `${(telemetry.frame_bytes / 1024).toFixed(0)} КБ / ${telemetry.encode_ms.toFixed(1)} мс`
+              : "—",
+          ],
+        ]
+      : [
+          ["Бэкенд", runtime ? `${runtime.arch.toUpperCase()} · Taichi` : "—"],
+          ["Релаксация τ", tau !== undefined ? tau.toFixed(4) : "—"],
+          ...(isLes
+            ? [
+                [
+                  "Макс. ν_t (LES)",
+                  maxNuT !== undefined ? maxNuT.toFixed(5) : "—",
+                ] as [string, string],
+              ]
+            : []),
+          ["Макс. |u|", maxSpeed !== undefined ? `${maxSpeed.toFixed(4)} lu/ts` : "—"],
+          ["Ячеек тела", solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—"],
+        ];
 
   return (
     <aside
-      className="flex w-full shrink-0 flex-col overflow-y-auto border-t lg:w-76 lg:border-t-0 lg:border-l"
+      className="flex w-full shrink-0 flex-col overflow-y-auto border-t select-none lg:w-76 lg:border-t-0 lg:border-l"
       style={{
         backgroundColor: "var(--bg-panel)",
         borderColor: "var(--border)",
       }}
     >
-      {/* 1. Scalar Field */}
+      {/* 1. Physics Method Selector (Stage 3) */}
+      <section
+        className="border-b px-3.5 py-2.5"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        <SectionHeading title="Физический метод (2D)" />
+        <div className="grid grid-cols-2 gap-1">
+          {availableSolvers.map((item) => {
+            const active = item.name === solverName;
+            return (
+              <button
+                key={item.name}
+                type="button"
+                onClick={() => onSelectSolver(item.name)}
+                className="rounded-[3px] border px-2 py-1.5 text-left text-[11px] transition-colors"
+                style={{
+                  backgroundColor: active
+                    ? "var(--accent)"
+                    : "var(--bg-control)",
+                  borderColor: active ? "var(--accent)" : "var(--border)",
+                  color: active ? "var(--accent-text)" : "var(--text-primary)",
+                  fontWeight: active ? 600 : 400,
+                }}
+              >
+                {item.short_label}
+              </button>
+            );
+          })}
+        </div>
+        {solver?.description && (
+          <p
+            className="mt-1.5 text-[10.5px] leading-snug"
+            style={{ color: "var(--text-muted)" }}
+          >
+            {solver.description}
+          </p>
+        )}
+      </section>
+
+      {/* 2. Panel Method Cp(x/c) Live Plot */}
+      {isPanel && metrics?.cp_upper && metrics?.cp_lower && (
+        <section
+          className="border-b px-3.5 py-2.5"
+          style={{ borderColor: "var(--border-subtle)" }}
+        >
+          <SectionHeading title="График Cp(x/c) и Cl" note={`NACA ${nacaCode}`} />
+          <CpChart
+            cpUpper={metrics.cp_upper}
+            cpLower={metrics.cp_lower}
+            cl={metrics.cl ?? 0}
+            cmC4={metrics.cm_c4 ?? 0}
+            cpMin={metrics.cp_min ?? -1.5}
+          />
+        </section>
+      )}
+
+      {/* 3. Scalar Field */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -146,14 +278,14 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 2. Geometry & Airfoil Presets */}
+      {/* 4. Geometry & Airfoil Presets */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <SectionHeading title="Геометрия препятствия" />
-        <div className="grid grid-cols-3 gap-1">
-          {GEOMETRY_PRESETS.map((p) => {
+        <div className={`grid gap-1 ${isPanel ? "grid-cols-2" : "grid-cols-3"}`}>
+          {visiblePresets.map((p) => {
             const active = activePreset === p.id;
             return (
               <button
@@ -184,60 +316,56 @@ export function ControlPanel({
           })}
         </div>
 
-        {/* NACA 4-digit selector */}
         {activePreset === "naca" && (
-          <div className="mt-2.5 flex flex-col gap-2">
-            <div className="flex items-center gap-1">
-              {NACA_QUICK_CODES.map((code) => {
-                const active = nacaCode === code;
-                return (
-                  <button
-                    key={code}
-                    type="button"
-                    onClick={() => applyPresetPatch({ naca_code: code })}
-                    className="font-mono-tabular flex-1 rounded-[3px] border py-1 text-[11px] transition-colors"
-                    style={{
-                      backgroundColor: active
-                        ? "var(--accent)"
-                        : "var(--bg-control)",
-                      borderColor: active ? "var(--accent)" : "var(--border)",
-                      color: active ? "var(--accent-text)" : "var(--text-primary)",
-                      fontWeight: active ? 600 : 400,
-                    }}
-                  >
-                    {code}
-                  </button>
-                );
-              })}
-              <input
-                type="text"
-                maxLength={4}
-                placeholder={nacaCode}
-                value={customNaca}
-                onChange={(e) => {
-                  const digits = e.target.value.replace(/\D/g, "").slice(0, 4);
-                  setCustomNaca(digits);
-                  if (digits.length === 4) {
-                    applyPresetPatch({ naca_code: digits });
-                  }
-                }}
-                title="Введите 4-значный код NACA (например 4415)"
-                className="font-mono-tabular w-13 rounded-[3px] border px-1.5 py-1 text-center text-[11px]"
-                style={{
-                  backgroundColor: "var(--bg-control)",
-                  borderColor: "var(--border)",
-                  color: "var(--text-primary)",
-                }}
-              />
-            </div>
+          <div className="mt-2 flex items-center gap-1">
+            {NACA_QUICK_CODES.map((code) => {
+              const active = nacaCode === code;
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => applyPresetPatch({ naca_code: code })}
+                  className="font-mono-tabular flex-1 rounded-[3px] border py-1 text-[11px] transition-colors"
+                  style={{
+                    backgroundColor: active
+                      ? "var(--accent)"
+                      : "var(--bg-control)",
+                    borderColor: active ? "var(--accent)" : "var(--border)",
+                    color: active ? "var(--accent-text)" : "var(--text-primary)",
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {code}
+                </button>
+              );
+            })}
+            <input
+              type="text"
+              maxLength={4}
+              placeholder={nacaCode}
+              value={customNaca}
+              onChange={(e) => {
+                const digits = e.target.value.replace(/\D/g, "").slice(0, 4);
+                setCustomNaca(digits);
+                if (digits.length === 4) {
+                  applyPresetPatch({ naca_code: digits });
+                }
+              }}
+              title="Введите 4-значный код NACA (например 4415)"
+              className="font-mono-tabular w-13 rounded-[3px] border px-1.5 py-1 text-center text-[11px]"
+              style={{
+                backgroundColor: "var(--bg-control)",
+                borderColor: "var(--border)",
+                color: "var(--text-primary)",
+              }}
+            />
           </div>
         )}
 
-        {/* Angle of Attack / Rotation slider for NACA, Square, Wedge */}
         {(activePreset === "naca" ||
           activePreset === "square" ||
           activePreset === "wedge") && (
-          <label className="mt-2.5 flex flex-col gap-0.5 text-[12px]">
+          <label className="mt-2 flex flex-col gap-0.5 text-[12px]">
             <div className="flex items-baseline justify-between">
               <span style={{ color: "var(--text-secondary)" }}>
                 {activePreset === "naca" ? "Угол атаки α" : "Поворот тела"}
@@ -263,9 +391,8 @@ export function ControlPanel({
           </label>
         )}
 
-        {/* Characteristic Size / Chord slider */}
         {activePreset !== "empty" && (
-          <label className="mt-2 flex flex-col gap-0.5 text-[12px]">
+          <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
             <div className="flex items-baseline justify-between">
               <span style={{ color: "var(--text-secondary)" }}>
                 {activePreset === "naca" ? "Хорда крыла" : "Размер тела"}
@@ -292,86 +419,272 @@ export function ControlPanel({
         )}
       </section>
 
-      {/* 3. LBM Physics Parameters */}
+      {/* 5. Method-Specific Physics Parameters */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <SectionHeading
-          title="Параметры потока (LBM)"
-          note={reynolds !== undefined ? `Re ≈ ${reynolds.toFixed(0)}` : undefined}
+          title="Параметры метода"
+          note={
+            !isPanel && reynolds !== undefined
+              ? `Re ≈ ${reynolds.toFixed(0)}`
+              : undefined
+          }
         />
+
         <div className="flex flex-col gap-2">
-          <label className="flex flex-col gap-0.5 text-[12px]">
-            <div className="flex items-baseline justify-between">
-              <span style={{ color: "var(--text-secondary)" }}>Скорость входа u₀</span>
-              <span
-                className="font-mono-tabular font-medium"
-                style={{ color: "var(--text-primary)" }}
-              >
-                {uInlet.toFixed(3)} lu/ts
-              </span>
-            </div>
-            <input
-              type="range"
-              className="sci-slider"
-              min={0.02}
-              max={0.13}
-              step={0.005}
-              value={uInlet}
-              onChange={(e) =>
-                onParamChange({ u_inlet: parseFloat(e.target.value) })
-              }
-            />
-          </label>
+          {isLbm && (
+            <>
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>Скорость входа u₀</span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {uInlet.toFixed(3)} lu/ts
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={0.02}
+                  max={0.13}
+                  step={0.005}
+                  value={uInlet}
+                  onChange={(e) =>
+                    onParamChange({ u_inlet: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
 
-          <label className="flex flex-col gap-0.5 text-[12px]">
-            <div className="flex items-baseline justify-between">
-              <span style={{ color: "var(--text-secondary)" }}>Вязкость ν</span>
-              <span
-                className="font-mono-tabular font-medium"
-                style={{ color: "var(--text-primary)" }}
-              >
-                {viscosity.toFixed(4)}
-              </span>
-            </div>
-            <input
-              type="range"
-              className="sci-slider"
-              min={0.006}
-              max={0.06}
-              step={0.001}
-              value={viscosity}
-              onChange={(e) =>
-                onParamChange({ viscosity: parseFloat(e.target.value) })
-              }
-            />
-          </label>
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>Вязкость ν</span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {viscosity.toFixed(4)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={isLes ? 0.0005 : 0.005}
+                  max={isLes ? 0.03 : 0.06}
+                  step={isLes ? 0.0005 : 0.001}
+                  value={viscosity}
+                  onChange={(e) =>
+                    onParamChange({ viscosity: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
 
-          <label className="flex flex-col gap-0.5 text-[12px]">
-            <div className="flex items-baseline justify-between">
-              <span style={{ color: "var(--text-secondary)" }}>Шагов LBM / кадр</span>
-              <span
-                className="font-mono-tabular font-medium"
-                style={{ color: "var(--text-primary)" }}
-              >
-                {sessionState.substeps}
-              </span>
-            </div>
-            <input
-              type="range"
-              className="sci-slider"
-              min={1}
-              max={24}
-              step={1}
-              value={sessionState.substeps}
-              onChange={(e) =>
-                onParamChange({ substeps: parseInt(e.target.value, 10) })
-              }
-            />
-          </label>
+              {isLes && (
+                <label className="flex flex-col gap-0.5 text-[12px]">
+                  <div className="flex items-baseline justify-between">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      Smagorinsky Cs
+                    </span>
+                    <span
+                      className="font-mono-tabular font-medium"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      {smagCs.toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="sci-slider"
+                    min={0.05}
+                    max={0.32}
+                    step={0.01}
+                    value={smagCs}
+                    onChange={(e) =>
+                      onParamChange({ smagorinsky_cs: parseFloat(e.target.value) })
+                    }
+                  />
+                </label>
+              )}
 
-          {sessionState.active_field === "smoke" && (
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>Шагов LBM / кадр</span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {sessionState.substeps}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={1}
+                  max={24}
+                  step={1}
+                  value={sessionState.substeps}
+                  onChange={(e) =>
+                    onParamChange({ substeps: parseInt(e.target.value, 10) })
+                  }
+                />
+              </label>
+            </>
+          )}
+
+          {isStable && (
+            <>
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>Скорость входа u₀</span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {uInlet.toFixed(2)} яч/шаг
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={0.3}
+                  max={3.5}
+                  step={0.1}
+                  value={uInlet}
+                  onChange={(e) =>
+                    onParamChange({ u_inlet: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
+
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>Вязкость ν</span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {viscosity.toFixed(3)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={0.0}
+                  max={0.25}
+                  step={0.005}
+                  value={viscosity}
+                  onChange={(e) =>
+                    onParamChange({ viscosity: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
+
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    Удержание вихрей ε
+                  </span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {vortEps.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={0.0}
+                  max={1.2}
+                  step={0.05}
+                  value={vortEps}
+                  onChange={(e) =>
+                    onParamChange({ vorticity_eps: parseFloat(e.target.value) })
+                  }
+                />
+              </label>
+
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    Итераций давления
+                  </span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {pressIters}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={16}
+                  max={64}
+                  step={4}
+                  value={pressIters}
+                  onChange={(e) =>
+                    onParamChange({ pressure_iters: parseInt(e.target.value, 10) })
+                  }
+                />
+              </label>
+            </>
+          )}
+
+          {isPanel && (
+            <>
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>Число панелей N</span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {nPanels}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={48}
+                  max={144}
+                  step={8}
+                  value={nPanels}
+                  onChange={(e) =>
+                    onParamChange({ n_panels: parseInt(e.target.value, 10) })
+                  }
+                />
+              </label>
+
+              <label className="flex flex-col gap-0.5 text-[12px]">
+                <div className="flex items-baseline justify-between">
+                  <span style={{ color: "var(--text-secondary)" }}>Линий тока ψ</span>
+                  <span
+                    className="font-mono-tabular font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {streamCount}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="sci-slider"
+                  min={10}
+                  max={36}
+                  step={2}
+                  value={streamCount}
+                  onChange={(e) =>
+                    onParamChange({ streamline_count: parseInt(e.target.value, 10) })
+                  }
+                />
+              </label>
+            </>
+          )}
+
+          {!isPanel && sessionState.active_field === "smoke" && (
             <label className="flex flex-col gap-0.5 text-[12px]">
               <div className="flex items-baseline justify-between">
                 <span style={{ color: "var(--text-secondary)" }}>Струй дыма</span>
@@ -398,7 +711,7 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 4. Client Colormap */}
+      {/* 6. Client Colormap */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -436,7 +749,7 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 5. Mesh & Display */}
+      {/* 7. Mesh & Display */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -495,23 +808,12 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 6. LBM Diagnostics Table */}
+      {/* 8. Method Diagnostics Table */}
       <section className="px-3.5 py-2.5">
-        <SectionHeading title="Диагностика LBM" />
+        <SectionHeading title="Диагностика" />
         <table className="font-mono-tabular w-full border-collapse text-[11px]">
           <tbody>
-            {[
-              ["Бэкенд", runtime ? `${runtime.arch.toUpperCase()} (Taichi ${runtime.taichi_version})` : "—"],
-              ["Релаксация τ", tau !== undefined ? tau.toFixed(4) : "—"],
-              ["Макс. |u|", maxSpeed !== undefined ? `${maxSpeed.toFixed(4)} lu/ts` : "—"],
-              ["Ячеек тела", solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—"],
-              [
-                "Кадр / Код.",
-                telemetry
-                  ? `${(telemetry.frame_bytes / 1024).toFixed(0)} КБ / ${telemetry.encode_ms.toFixed(1)} мс`
-                  : "—",
-              ],
-            ].map(([label, value]) => (
+            {diagnosticRows.map(([label, value]) => (
               <tr
                 key={label}
                 className="border-b last:border-b-0"

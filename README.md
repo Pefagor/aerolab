@@ -46,7 +46,7 @@ AEROLAB_ARCH=cpu backend/.venv/bin/pytest backend/tests
 
 - [x] Этап 1: Каркас проекта и проверка связки Taichi (Apple Metal GPU) → Binary WebSocket → Web UI
 - [x] Этап 2: 2D-аэротруба на LBM (D2Q9) + режим «Песочница» (кисть, профили NACA, цветовые карты, дымовые струи)
-- [ ] Этап 3: Выбор физических методов в 2D (LBM, LBM+LES, Stable Fluids, панельный метод)
+- [x] Этап 3: Выбор физических методов в 2D (LBM BGK, LBM + Smagorinsky LES, 2D Stable Fluids, 2D Панельный метод с `Cp(x/c)` и `Cl`)
 - [ ] Этап 4: Режим «Инженерный расчёт» (единицы СИ, `Cd`/`Cl`, графики сходимости, зонд, CSV/JSON, валидация)
 - [ ] Этап 5: 3D-солверы на GPU (LBM D3Q19 + Stable Fluids 3D, срезы и 3D streamlines)
 - [ ] Этап 6: 3D-интерфейс (Three.js), импорт `.stl`/`.obj` и экспорт VTK (`.vti`)

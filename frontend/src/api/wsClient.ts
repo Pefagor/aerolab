@@ -208,6 +208,10 @@ export class SimWebSocketClient {
     this.sendJson({ type: "ping", client_ts: performance.now() });
   }
 
+  setSolver(solver: string): void {
+    this.sendJson({ type: "set_solver", solver });
+  }
+
   setParams(params: Record<string, unknown>): void {
     this.sendJson({ type: "set_params", params });
   }
