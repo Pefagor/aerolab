@@ -4,6 +4,10 @@ export type ConnectionStatus =
   | "reconnecting"
   | "disconnected";
 
+export type AppMode = "sandbox" | "engineering";
+
+export type FluidPresetId = "air" | "water" | "benchmark_re100" | "custom";
+
 export type ToolMode = "probe" | "brush" | "eraser";
 
 export type PresetId = "cylinder" | "naca" | "square" | "wedge" | "empty";
@@ -50,6 +54,49 @@ export interface SolverInfo {
   fields: FieldSpec[];
 }
 
+export interface EngineeringConfig {
+  u_si: number;
+  rho_si: number;
+  nu_si: number;
+  length_si: number;
+  fluid_preset: FluidPresetId;
+}
+
+export interface UnitMapping {
+  re_target: number;
+  re_effective: number;
+  u_lat: number;
+  nu_lat: number;
+  tau: number;
+  mach_lattice: number;
+  dx_m: number;
+  dt_s: number;
+  vel_scale: number;
+  pressure_scale: number;
+  vorticity_scale: number;
+  force_scale: number;
+  q_dyn_si: number;
+  stability_status: "ok" | "warning";
+  stability_message: string;
+  is_clamped: boolean;
+}
+
+export interface EngineeringPayload {
+  config: EngineeringConfig;
+  mapping: UnitMapping;
+}
+
+export interface HistoryPoint {
+  step: number;
+  t_s: number;
+  cd: number;
+  cl: number;
+  l_over_d: number;
+  fx_si: number;
+  fy_si: number;
+  residual: number;
+}
+
 export interface SolverParams {
   u_inlet?: number;
   viscosity?: number;
@@ -67,11 +114,13 @@ export interface SolverParams {
 }
 
 export interface SessionState {
+  mode?: AppMode;
   active_field: string;
   paused: boolean;
   target_fps: number;
   substeps: number;
   params: SolverParams;
+  engineering?: EngineeringPayload;
 }
 
 export interface HelloMessage {
@@ -82,23 +131,28 @@ export interface HelloMessage {
   available_solvers?: SolverCatalogItem[];
   solver: SolverInfo;
   state: SessionState;
+  history?: HistoryPoint[];
 }
 
 export interface StateAckMessage {
   type: "state_ack";
   state: SessionState;
+  history_cleared?: boolean;
 }
 
 export interface TelemetryMessage {
   type: "telemetry";
   step: number;
   grid: [number, number];
+  mode?: AppMode;
   paused: boolean;
   active_field: string;
   server_fps: number;
   compute_ms: number;
   encode_ms: number;
   frame_bytes: number;
+  engineering?: EngineeringPayload;
+  history_point?: HistoryPoint | null;
   metrics: {
     reynolds?: number;
     tau?: number;
@@ -106,8 +160,18 @@ export interface TelemetryMessage {
     max_speed?: number;
     max_nu_t?: number;
     max_div?: number;
+    cd?: number;
     cl?: number;
     cl_pressure?: number;
+    l_over_d?: number;
+    cd_avg?: number;
+    cl_avg?: number;
+    l_over_d_avg?: number;
+    fx_si?: number;
+    fy_si?: number;
+    residual?: number;
+    strouhal?: number | null;
+    sim_time_s?: number;
     cm_c4?: number;
     cp_min?: number;
     cp_max?: number;
@@ -133,6 +197,11 @@ export interface ProbeData {
   pressure: number;
   smoke?: number;
   nu_t?: number;
+  speed_si?: number;
+  ux_si?: number;
+  uy_si?: number;
+  pressure_si?: number;
+  vorticity_si?: number;
 }
 
 export interface BinaryFrame {

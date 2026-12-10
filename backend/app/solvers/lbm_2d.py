@@ -72,10 +72,15 @@ def _init_lbm_kernel(
                 f_a[q, i, j] = val
                 f_b[q, i, j] = val
         else:
-            # Tiny asymmetric seed speeds up natural Kármán vortex shedding behind symmetric bodies
-            uy_seed = 0.002 * u_in * ti.sin(6.2831853 * ti.cast(i, ti.f32) / ti.cast(nx, ti.f32))
-            if i == 0 or j == 0 or j == ny - 1:
-                uy_seed = 0.0
+            # Zero-net-momentum localized wake dipole: max on centerline, exact zero wall integral
+            uy_seed = (
+                0.025
+                * u_in
+                * ti.sin(12.5663706 * ti.cast(i, ti.f32) / ti.cast(nx, ti.f32))
+                * ti.cos(6.2831853 * (ti.cast(j, ti.f32) / ti.cast(ny, ti.f32) - 0.5))
+                if (nx // 4 <= i < nx // 2 and 0 < j < ny - 1)
+                else 0.0
+            )
             rho_buf[i, j] = 1.0
             ux_buf[i, j] = u_in
             uy_buf[i, j] = uy_seed
@@ -169,6 +174,12 @@ def _reconcile_obstacle_kernel(
 
 
 @ti.kernel
+def _lbm_zero_force_kernel(force_buf: ti.types.ndarray(dtype=ti.f32, ndim=1)):
+    force_buf[0] = 0.0
+    force_buf[1] = 0.0
+
+
+@ti.kernel
 def _lbm_d2q9_step_kernel(
     f_src: ti.types.ndarray(dtype=ti.f32, ndim=3),
     f_dst: ti.types.ndarray(dtype=ti.f32, ndim=3),
@@ -177,13 +188,14 @@ def _lbm_d2q9_step_kernel(
     uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     nu_t_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    force_buf: ti.types.ndarray(dtype=ti.f32, ndim=1),
     nx: ti.i32,
     ny: ti.i32,
     tau0: ti.f32,
     smagorinsky_cs: ti.f32,
     u_in: ti.f32,
 ):
-    """Fused pull-streaming + bounce-back + free-slip + Zou-He inlet/outlet + BGK/LES collide."""
+    """Fused pull-streaming + bounce-back + MEM force + free-slip + Zou-He + BGK/LES collide."""
     cs2 = smagorinsky_cs * smagorinsky_cs
     use_les = smagorinsky_cs > 1e-6
 
@@ -195,8 +207,11 @@ def _lbm_d2q9_step_kernel(
             nu_t_buf[i, j] = 0.0
             continue
 
-        # 1. Pull-stream from neighbors with obstacle bounce-back & top/bottom free-slip
+        # 1. Pull-stream from neighbors with half-way bounce-back & Momentum Exchange force
         loc = ti.Vector([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        local_fx = 0.0
+        local_fy = 0.0
+        hit_solid = 0
         for q in ti.static(range(9)):
             si = i - _CX[q]
             sj = j - _CY[q]
@@ -205,7 +220,8 @@ def _lbm_d2q9_step_kernel(
                 rq = _REFL_Y[q]
                 if 0 <= si < nx:
                     if obstacle_buf[si, j] != 0:
-                        loc[q] = f_src[_OPP[q], i, j]
+                        f_bb = f_src[_OPP[q], i, j]
+                        loc[q] = f_bb
                     else:
                         loc[q] = f_src[rq, si, j]
                 else:
@@ -214,9 +230,19 @@ def _lbm_d2q9_step_kernel(
                 loc[q] = f_src[q, i, j]
             else:
                 if obstacle_buf[si, sj] != 0:
-                    loc[q] = f_src[_OPP[q], i, j]
+                    f_bb = f_src[_OPP[q], i, j]
+                    loc[q] = f_bb
+                    # Momentum transferred from fluid onto solid across half-way link:
+                    # F = 2 * c_opp * f_bb = -2 * c_q * f_bb
+                    local_fx += -2.0 * ti.cast(_CX[q], ti.f32) * f_bb
+                    local_fy += -2.0 * ti.cast(_CY[q], ti.f32) * f_bb
+                    hit_solid = 1
                 else:
                     loc[q] = f_src[q, si, sj]
+
+        if hit_solid != 0:
+            ti.atomic_add(force_buf[0], local_fx)
+            ti.atomic_add(force_buf[1], local_fy)
 
         # 2. Boundary conditions on left inlet (i == 0) and right outlet (i == nx - 1)
         if i == 0:
@@ -294,8 +320,10 @@ def _lbm_d2q9_step_kernel(
                 pi_xy += cx_f * cy_f * f_neq
 
         tau_eff = tau0
+        pi_diff = 0.5 * (pi_xx - pi_yy)
         if use_les:
-            pi_mag = ti.sqrt(pi_xx * pi_xx + pi_yy * pi_yy + 2.0 * pi_xy * pi_xy)
+            # Deviatoric (traceless) stress norm for Smagorinsky LES
+            pi_mag = ti.sqrt(2.0 * pi_diff * pi_diff + 2.0 * pi_xy * pi_xy)
             tau_eff = 0.5 * (tau0 + ti.sqrt(tau0 * tau0 + _SQRT2_18 * cs2 * pi_mag * inv_rho))
             tau_eff = ti.max(0.503, tau_eff)
             nu_t_buf[i, j] = (tau_eff - tau0) / 3.0
@@ -303,13 +331,29 @@ def _lbm_d2q9_step_kernel(
             nu_t_buf[i, j] = 0.0
 
         eff_omega = 1.0 / tau_eff
-        # Subtle 4-cell sponge near right outlet to damp acoustic reflections
-        if i >= nx - 5:
-            sponge = ti.cast(i - (nx - 6), ti.f32) / 5.0
-            eff_omega = eff_omega * (1.0 - 0.35 * sponge) + 1.0 * (0.35 * sponge)
+        # Acoustic sponges at left inlet & right outlet damp high-Re boundary reflections
+        if i <= 6:
+            inlet_sponge = ti.cast(7 - i, ti.f32) / 7.0
+            eff_omega = eff_omega * (1.0 - 0.55 * inlet_sponge) + 1.0 * (0.55 * inlet_sponge)
+        elif i >= nx - 7:
+            sponge = ti.cast(i - (nx - 8), ti.f32) / 7.0
+            eff_omega = eff_omega * (1.0 - 0.55 * sponge) + 1.0 * (0.55 * sponge)
 
         for q in ti.static(range(9)):
-            f_dst[q, i, j] = loc[q] + eff_omega * (feq_vec[q] - loc[q])
+            if use_les:
+                # Traceless Regularized LBM (MRT with omega_bulk = omega_ghost = 1.0):
+                # damps compressible acoustic & 2Δx checkerboard modes while preserving
+                # exact shear viscosity ν = (tau_eff - 0.5) / 3 and Smagorinsky LES ν_t
+                cx_f = ti.cast(_CX[q], ti.f32)
+                cy_f = ti.cast(_CY[q], ti.f32)
+                f1_shear = (
+                    4.5
+                    * _W[q]
+                    * ((cx_f * cx_f - cy_f * cy_f) * pi_diff + 2.0 * cx_f * cy_f * pi_xy)
+                )
+                f_dst[q, i, j] = feq_vec[q] + (1.0 - eff_omega) * f1_shear
+            else:
+                f_dst[q, i, j] = loc[q] + eff_omega * (feq_vec[q] - loc[q])
 
 
 @ti.kernel
@@ -421,17 +465,39 @@ def _extract_field_kernel(
 def _compute_lbm_stats_kernel(
     ux_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     uy_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    ux_prev: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_prev: ti.types.ndarray(dtype=ti.f32, ndim=2),
     nu_t_buf: ti.types.ndarray(dtype=ti.f32, ndim=2),
     obstacle_buf: ti.types.ndarray(dtype=ti.i32, ndim=2),
-    out_stats: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    nx: ti.i32,
+    ny: ti.i32,
+    col_stats: ti.types.ndarray(dtype=ti.f32, ndim=2),
 ):
-    out_stats[0] = 0.0
-    out_stats[1] = 0.0
-    for i, j in ux_buf:
-        if obstacle_buf[i, j] == 0:
-            s = ti.sqrt(ux_buf[i, j] * ux_buf[i, j] + uy_buf[i, j] * uy_buf[i, j])
-            ti.atomic_max(out_stats[0], s)
-            ti.atomic_max(out_stats[1], nu_t_buf[i, j])
+    """Atomic-free per-column reduction (avoids Metal f32 CAS spin-loop contention)."""
+    for i in range(nx):
+        max_u = 0.0
+        max_nut = 0.0
+        sum_d2 = 0.0
+        sum_u2 = 0.0
+        for j in range(ny):
+            if obstacle_buf[i, j] == 0:
+                ux = ux_buf[i, j]
+                uy = uy_buf[i, j]
+                u2 = ux * ux + uy * uy
+                s = ti.sqrt(u2)
+                dux = ux - ux_prev[i, j]
+                duy = uy - uy_prev[i, j]
+                if s > max_u:
+                    max_u = s
+                nut = nu_t_buf[i, j]
+                if nut > max_nut:
+                    max_nut = nut
+                sum_d2 += dux * dux + duy * duy
+                sum_u2 += u2
+        col_stats[i, 0] = max_u
+        col_stats[i, 1] = max_nut
+        col_stats[i, 2] = sum_d2
+        col_stats[i, 3] = sum_u2
 
 
 class Lbm2DSolver(BaseSolver):
@@ -522,12 +588,20 @@ class Lbm2DSolver(BaseSolver):
         self._rho_nd: Any = None
         self._ux_nd: Any = None
         self._uy_nd: Any = None
+        self._ux_prev_nd: Any = None
+        self._uy_prev_nd: Any = None
         self._nu_t_nd: Any = None
         self._obs_nd: Any = None
         self._obs_prev_nd: Any = None
         self._out_f32_nd: Any = None
         self._out_q_nd: Any = None
         self._stats_nd: Any = None
+        self._force_nd: Any = None
+
+        self._last_fx_lat: float = 0.0
+        self._last_fy_lat: float = 0.0
+        self._last_substeps: int = 1
+        self._last_residual: float = 1.0
 
         self._obstacle_np: np.ndarray = np.zeros((height, width), dtype=np.uint8)
         self._allocate_buffers(width, height)
@@ -549,13 +623,16 @@ class Lbm2DSolver(BaseSolver):
         self._rho_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._ux_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._uy_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
+        self._ux_prev_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
+        self._uy_prev_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._nu_t_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._obs_nd = ti.ndarray(dtype=ti.i32, shape=(nx, ny))
         self._obs_prev_nd = ti.ndarray(dtype=ti.i32, shape=(nx, ny))
 
         self._out_f32_nd = ti.ndarray(dtype=ti.f32, shape=(ny, nx))
         self._out_q_nd = ti.ndarray(dtype=ti.i32, shape=(ny, nx))
-        self._stats_nd = ti.ndarray(dtype=ti.f32, shape=(2,))
+        self._stats_nd = ti.ndarray(dtype=ti.f32, shape=(nx, 4))
+        self._force_nd = ti.ndarray(dtype=ti.f32, shape=(2,))
 
         self._f_idx = 0
         self._smoke_idx = 0
@@ -611,6 +688,11 @@ class Lbm2DSolver(BaseSolver):
             self.height,
             self._u_inlet,
         )
+        self._ux_prev_nd.copy_from(self._ux_nd)
+        self._uy_prev_nd.copy_from(self._uy_nd)
+        self._last_fx_lat = 0.0
+        self._last_fy_lat = 0.0
+        self._last_residual = 1.0
         ti.sync()
 
     def apply_preset(self, config: PresetConfig, *, reset_flow: bool = False) -> None:
@@ -715,6 +797,10 @@ class Lbm2DSolver(BaseSolver):
         cs = self._smagorinsky_cs if self._use_les else 0.0
 
         t0 = time.perf_counter()
+        self._ux_prev_nd.copy_from(self._ux_nd)
+        self._uy_prev_nd.copy_from(self._uy_nd)
+        _lbm_zero_force_kernel(self._force_nd)
+
         for _ in range(substeps):
             src = self._f_bufs[self._f_idx]
             dst = self._f_bufs[1 - self._f_idx]
@@ -726,6 +812,7 @@ class Lbm2DSolver(BaseSolver):
                 self._uy_nd,
                 self._nu_t_nd,
                 self._obs_nd,
+                self._force_nd,
                 self.width,
                 self.height,
                 tau0,
@@ -754,6 +841,10 @@ class Lbm2DSolver(BaseSolver):
             self._smoke_idx = 1 - self._smoke_idx
 
         ti.sync()
+        force_np = self._force_nd.to_numpy()
+        self._last_fx_lat = float(force_np[0]) / float(substeps)
+        self._last_fy_lat = float(force_np[1]) / float(substeps)
+        self._last_substeps = substeps
         return (time.perf_counter() - t0) * 1000.0
 
     def _field_spec_and_bounds(self, field_name: str) -> tuple[FieldSpec, float, float]:
@@ -814,15 +905,42 @@ class Lbm2DSolver(BaseSolver):
 
     def get_metrics(self) -> dict[str, Any]:
         _compute_lbm_stats_kernel(
-            self._ux_nd, self._uy_nd, self._nu_t_nd, self._obs_nd, self._stats_nd
+            self._ux_nd,
+            self._uy_nd,
+            self._ux_prev_nd,
+            self._uy_prev_nd,
+            self._nu_t_nd,
+            self._obs_nd,
+            self.width,
+            self.height,
+            self._stats_nd,
         )
         ti.sync()
-        max_u = float(self._stats_nd[0])
-        max_nu_t = float(self._stats_nd[1])
+        stats_np = self._stats_nd.to_numpy()
+        max_u = float(stats_np[:, 0].max()) if stats_np.size else 0.0
+        max_nu_t = float(stats_np[:, 1].max()) if stats_np.size else 0.0
+        sum_diff2 = max(0.0, float(stats_np[:, 2].sum())) if stats_np.size else 0.0
+        sum_u2 = max(0.0, float(stats_np[:, 3].sum())) if stats_np.size else 0.0
         if not math.isfinite(max_u):
             max_u = 0.0
         if not math.isfinite(max_nu_t):
             max_nu_t = 0.0
+
+        residual = math.sqrt(sum_diff2) / (
+            math.sqrt(sum_u2) * max(1, self._last_substeps) + 1e-8
+        )
+        if not math.isfinite(residual):
+            residual = 0.0
+        self._last_residual = residual
+
+        # Dimensionless aerodynamic force coefficients via Momentum Exchange
+        q_ref = 0.5 * (self._u_inlet**2) * max(self._char_length, 1.0)
+        if self._solid_cells > 0 and q_ref > 1e-10:
+            cd = self._last_fx_lat / q_ref
+            cl = self._last_fy_lat / q_ref
+            l_over_d = cl / cd if abs(cd) > 1e-3 else 0.0
+        else:
+            cd, cl, l_over_d = 0.0, 0.0, 0.0
 
         reynolds = (self._u_inlet * self._char_length) / max(self._viscosity, 1e-6)
         mach_lattice = self._u_inlet * math.sqrt(3.0)
@@ -831,6 +949,12 @@ class Lbm2DSolver(BaseSolver):
             "tau": round(self.tau, 4),
             "mach_lattice": round(mach_lattice, 3),
             "max_speed": round(max_u, 4),
+            "fx_lat": round(self._last_fx_lat, 6),
+            "fy_lat": round(self._last_fy_lat, 6),
+            "cd": round(cd, 4),
+            "cl": round(cl, 4),
+            "l_over_d": round(l_over_d, 3),
+            "residual": float(f"{residual:.3e}"),
             "solid_cells": self._solid_cells,
             "char_length": round(self._char_length, 1),
             "cells": self.width * self.height,

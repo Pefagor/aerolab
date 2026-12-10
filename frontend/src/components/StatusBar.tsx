@@ -1,4 +1,5 @@
 import type {
+  AppMode,
   ConnectionStatus,
   RuntimeInfo,
   SolverInfo,
@@ -9,6 +10,7 @@ interface StatusBarProps {
   status: ConnectionStatus;
   runtime: RuntimeInfo | null;
   solver: SolverInfo | null;
+  mode: AppMode;
   renderFps: number;
   rttMs: number | null;
   bandwidthMBps: number;
@@ -21,6 +23,7 @@ export function StatusBar({
   status,
   runtime,
   solver,
+  mode,
   renderFps,
   rttMs,
   bandwidthMBps,
@@ -37,10 +40,14 @@ export function StatusBar({
         ? "Переподключение..."
         : "Подключение...";
 
-  const reynolds = telemetry?.metrics?.reynolds;
-  const mach = telemetry?.metrics?.mach_lattice;
-  const cl = telemetry?.metrics?.cl;
-  const cmC4 = telemetry?.metrics?.cm_c4;
+  const m = telemetry?.metrics;
+  const reynolds =
+    mode === "engineering"
+      ? telemetry?.engineering?.mapping.re_effective ?? m?.reynolds
+      : m?.reynolds;
+  const mach = m?.mach_lattice;
+  const cd = m?.cd_avg ?? m?.cd;
+  const cl = m?.cl_avg ?? m?.cl;
 
   return (
     <footer
@@ -81,8 +88,27 @@ export function StatusBar({
           {gridWidth}×{gridHeight}
         </span>
 
-        {cl !== undefined ? (
+        {reynolds !== undefined && (
           <>
+            <span style={{ color: "var(--border-strong)" }}>|</span>
+            <span>
+              Re:{" "}
+              <strong style={{ color: "var(--text-primary)" }}>
+                {reynolds.toFixed(0)}
+              </strong>
+            </span>
+          </>
+        )}
+
+        {mode === "engineering" && cd !== undefined && cl !== undefined ? (
+          <>
+            <span style={{ color: "var(--border-strong)" }}>|</span>
+            <span>
+              Cd:{" "}
+              <strong style={{ color: "var(--text-primary)" }}>
+                {cd.toFixed(3)}
+              </strong>
+            </span>
             <span style={{ color: "var(--border-strong)" }}>|</span>
             <span>
               Cl:{" "}
@@ -90,43 +116,19 @@ export function StatusBar({
                 {cl >= 0 ? `+${cl.toFixed(3)}` : cl.toFixed(3)}
               </strong>
             </span>
-            {cmC4 !== undefined && (
-              <>
-                <span className="hidden md:inline" style={{ color: "var(--border-strong)" }}>
-                  |
-                </span>
-                <span className="hidden md:inline">
-                  Cm:{" "}
-                  <strong style={{ color: "var(--text-primary)" }}>
-                    {cmC4.toFixed(3)}
-                  </strong>
-                </span>
-              </>
-            )}
           </>
         ) : (
-          reynolds !== undefined && (
+          mach !== undefined && (
             <>
-              <span style={{ color: "var(--border-strong)" }}>|</span>
-              <span>
-                Re:{" "}
+              <span className="hidden md:inline" style={{ color: "var(--border-strong)" }}>
+                |
+              </span>
+              <span className="hidden md:inline">
+                Ma:{" "}
                 <strong style={{ color: "var(--text-primary)" }}>
-                  {reynolds.toFixed(0)}
+                  {mach.toFixed(3)}
                 </strong>
               </span>
-              {mach !== undefined && (
-                <>
-                  <span className="hidden md:inline" style={{ color: "var(--border-strong)" }}>
-                    |
-                  </span>
-                  <span className="hidden md:inline">
-                    Ma:{" "}
-                    <strong style={{ color: "var(--text-primary)" }}>
-                      {mach.toFixed(3)}
-                    </strong>
-                  </span>
-                </>
-              )}
             </>
           )
         )}

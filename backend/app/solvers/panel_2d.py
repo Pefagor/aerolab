@@ -654,13 +654,18 @@ class Panel2DSolver(BaseSolver):
 
     def get_metrics(self) -> dict[str, Any]:
         sol = self._solution
+        cl = float(sol.get("cl", 0.0))
         return {
-            "cl": round(float(sol.get("cl", 0.0)), 4),
+            "cd": 0.0,
+            "cl": round(cl, 4),
             "cl_pressure": round(float(sol.get("cl_pressure", 0.0)), 4),
+            "l_over_d": 0.0,
+            "residual": 0.0,
             "cm_c4": round(float(sol.get("cm_c4", 0.0)), 4),
             "cp_min": round(float(sol.get("cp_min", 0.0)), 3),
             "cp_max": round(float(sol.get("cp_max", 0.0)), 3),
             "n_panels": self._n_panels,
+            "char_length": round(self._char_length, 1),
             "solid_cells": self._solid_cells,
             "cells": self.width * self.height,
             "cp_upper": sol.get("cp_upper", []),

@@ -1,17 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import type {
+  AppMode,
   BinaryFrame,
   ColormapId,
   FieldSpec,
   ProbeData,
   ToolMode,
+  UnitMapping,
 } from "../api/types";
 import { COLORMAPS, renderScalarFieldToRgba } from "./colormaps";
 
 interface CanvasViewportProps {
   latestFieldRef: React.MutableRefObject<BinaryFrame | null>;
   latestObstacleRef: React.MutableRefObject<BinaryFrame | null>;
-  frameVersion: number;
+  canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
+  paintTriggerRef: React.MutableRefObject<(() => void) | null>;
+  hasFrame: boolean;
+  mode: AppMode;
+  unitMapping: UnitMapping | undefined;
   colormapId: ColormapId;
   smoothRendering: boolean;
   showObstacle: boolean;
@@ -33,7 +39,8 @@ interface CanvasViewportProps {
 
 function formatTick(value: number): string {
   const abs = Math.abs(value);
-  if (abs >= 100) return value.toFixed(0);
+  if (abs >= 1000) return value.toFixed(0);
+  if (abs >= 100) return value.toFixed(1);
   if (abs >= 10) return value.toFixed(1);
   if (abs >= 1) return value.toFixed(2);
   if (abs >= 0.01) return value.toFixed(3);
@@ -41,10 +48,29 @@ function formatTick(value: number): string {
   return value.toFixed(4);
 }
 
+function getDisplayScale(
+  mode: AppMode,
+  fieldName: string | undefined,
+  defaultUnits: string,
+  mp: UnitMapping | undefined,
+): { factor: number; units: string } {
+  if (mode !== "engineering" || !mp || !fieldName) {
+    return { factor: 1, units: defaultUnits };
+  }
+  if (fieldName === "speed") return { factor: mp.vel_scale, units: "м/с" };
+  if (fieldName === "pressure") return { factor: mp.pressure_scale, units: "Па" };
+  if (fieldName === "vorticity") return { factor: mp.vorticity_scale, units: "1/с" };
+  return { factor: 1, units: defaultUnits };
+}
+
 export function CanvasViewport({
   latestFieldRef,
   latestObstacleRef,
-  frameVersion,
+  canvasExportRef,
+  paintTriggerRef,
+  hasFrame,
+  mode,
+  unitMapping,
   colormapId,
   smoothRendering,
   showObstacle,
@@ -61,7 +87,6 @@ export function CanvasViewport({
   const imageDataRef = useRef<ImageData | null>(null);
   const lastProbeTimeRef = useRef<number>(0);
 
-  // Active brush drag state
   const dragRef = useRef<{
     active: boolean;
     erase: boolean;
@@ -88,6 +113,17 @@ export function CanvasViewport({
   } | null>(null);
 
   useEffect(() => {
+    canvasExportRef.current = displayCanvasRef.current;
+    return () => {
+      canvasExportRef.current = null;
+    };
+  }, [canvasExportRef]);
+
+  const renderConfigRef = useRef({ colormapId, smoothRendering, showObstacle });
+  renderConfigRef.current = { colormapId, smoothRendering, showObstacle };
+
+  const paintNow = useRef<() => void>(() => {});
+  paintNow.current = () => {
     const field = latestFieldRef.current;
     const displayCanvas = displayCanvasRef.current;
     if (!field || !displayCanvas) return;
@@ -119,7 +155,8 @@ export function CanvasViewport({
         ? obstacleFrame.payload
         : null;
 
-    const cmap = COLORMAPS[colormapId];
+    const cfg = renderConfigRef.current;
+    const cmap = COLORMAPS[cfg.colormapId];
     renderScalarFieldToRgba(
       field.payload,
       obstacleMask,
@@ -127,7 +164,7 @@ export function CanvasViewport({
       height,
       cmap.lut,
       imageDataRef.current.data,
-      showObstacle,
+      cfg.showObstacle,
     );
     offCtx.putImageData(imageDataRef.current, 0, 0);
 
@@ -143,7 +180,7 @@ export function CanvasViewport({
     const ctx = displayCanvas.getContext("2d");
     if (!ctx) return;
 
-    ctx.imageSmoothingEnabled = smoothRendering;
+    ctx.imageSmoothingEnabled = cfg.smoothRendering;
     ctx.imageSmoothingQuality = "high";
     ctx.clearRect(0, 0, displayCanvas.width, displayCanvas.height);
     ctx.drawImage(offscreen, 0, 0, displayCanvas.width, displayCanvas.height);
@@ -156,7 +193,18 @@ export function CanvasViewport({
         ? prev
         : { min: field.minVal, max: field.maxVal, w: width, h: height },
     );
-  }, [frameVersion, colormapId, smoothRendering, showObstacle, latestFieldRef, latestObstacleRef]);
+  };
+
+  useEffect(() => {
+    paintTriggerRef.current = () => paintNow.current();
+    return () => {
+      paintTriggerRef.current = null;
+    };
+  }, [paintTriggerRef]);
+
+  useEffect(() => {
+    paintNow.current();
+  }, [hasFrame, colormapId, smoothRendering, showObstacle, mode]);
 
   const clientToGrid = (clientX: number, clientY: number) => {
     const field = latestFieldRef.current;
@@ -190,7 +238,6 @@ export function CanvasViewport({
     if (!coords) return;
 
     e.currentTarget.setPointerCapture(e.pointerId);
-    // Right-click always erases even when Brush is active
     const erase = toolMode === "eraser" || e.button === 2;
     dragRef.current = {
       active: true,
@@ -235,7 +282,6 @@ export function CanvasViewport({
       return;
     }
 
-    // Probe mode
     setBrushCursor(null);
     const { col, row, field } = coords;
     const idx = row * field.width + col;
@@ -273,9 +319,16 @@ export function CanvasViewport({
   };
 
   const cmap = COLORMAPS[colormapId];
-  const units = fieldSpec?.units ?? "";
+  const displayScale = getDisplayScale(
+    mode,
+    fieldSpec?.name,
+    fieldSpec?.units ?? "",
+    unitMapping,
+  );
+  const minDisplay = bounds.min * displayScale.factor;
+  const maxDisplay = bounds.max * displayScale.factor;
   const ticks = [0, 0.25, 0.5, 0.75, 1].map(
-    (t) => bounds.min + t * (bounds.max - bounds.min),
+    (t) => minDisplay + t * (maxDisplay - minDisplay),
   );
 
   const hintText =
@@ -283,16 +336,23 @@ export function CanvasViewport({
       ? "ЛКМ: рисовать препятствие · ПКМ: ластик"
       : toolMode === "eraser"
         ? "ЛКМ: стирать препятствие"
-        : "Поток слева направо (U∞ → +X)";
+        : mode === "engineering"
+          ? "Зонд в единицах СИ (м/с, Па, 1/с)"
+          : "Поток слева направо (U∞ → +X)";
+
+  const maxPlotWidth =
+    mode === "engineering"
+      ? "min(1080px, max(420px, calc((100vh - 385px) * 2)))"
+      : "min(1160px, max(480px, calc((100vh - 210px) * 2)))";
 
   return (
     <div
-      className="relative flex shrink-0 flex-col items-center justify-center p-4 select-none lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:p-6"
+      className="relative flex shrink-0 flex-col items-center justify-center p-3 select-none lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:px-5 lg:py-3.5"
       style={{ backgroundColor: "var(--bg-stage)" }}
     >
       <div
-        className="flex w-full flex-col gap-2.5"
-        style={{ maxWidth: "min(1160px, max(480px, calc((100vh - 210px) * 2)))" }}
+        className="flex w-full flex-col gap-2"
+        style={{ maxWidth: maxPlotWidth }}
       >
         {/* Plot Header Caption */}
         <div
@@ -306,8 +366,10 @@ export function CanvasViewport({
             >
               {fieldSpec?.label ?? "Поле потока"}
             </span>
-            {units && (
-              <span className="font-mono-tabular text-[11px]">[{units}]</span>
+            {displayScale.units && (
+              <span className="font-mono-tabular text-[11px]">
+                [{displayScale.units}]
+              </span>
             )}
             <span
               className="font-mono-tabular text-[11px]"
@@ -364,7 +426,7 @@ export function CanvasViewport({
           )}
 
           {/* Waiting Overlay */}
-          {frameVersion === 0 && (
+          {!hasFrame && (
             <div
               className="absolute inset-0 flex items-center justify-center text-[12px]"
               style={{
@@ -372,7 +434,7 @@ export function CanvasViewport({
                 color: "var(--text-secondary)",
               }}
             >
-              Инициализация 2D LBM солвера на GPU…
+              Инициализация 2D солвера на GPU…
             </div>
           )}
 
@@ -400,7 +462,8 @@ export function CanvasViewport({
                   </span>
                 ) : (
                   <span className="font-semibold">
-                    {formatTick(hoverInfo.approxVal)} {units}
+                    {formatTick(hoverInfo.approxVal * displayScale.factor)}{" "}
+                    {displayScale.units}
                   </span>
                 )}
               </div>
@@ -412,14 +475,33 @@ export function CanvasViewport({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <span>|V|={probeData.speed.toFixed(4)}</span>
-                  {probeData.ux !== undefined && probeData.uy !== undefined && (
-                    <span>
-                      u=({probeData.ux.toFixed(3)}, {probeData.uy.toFixed(3)})
-                    </span>
+                  {mode === "engineering" && probeData.speed_si !== undefined ? (
+                    <>
+                      <span>|V|={probeData.speed_si.toFixed(2)} м/с</span>
+                      {probeData.ux_si !== undefined && probeData.uy_si !== undefined && (
+                        <span>
+                          V=({probeData.ux_si.toFixed(2)}, {probeData.uy_si.toFixed(2)}) м/с
+                        </span>
+                      )}
+                      {probeData.pressure_si !== undefined && (
+                        <span>Δp={probeData.pressure_si.toFixed(1)} Па</span>
+                      )}
+                      {probeData.vorticity_si !== undefined && (
+                        <span>ω={probeData.vorticity_si.toFixed(1)} 1/с</span>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span>|V|={probeData.speed.toFixed(4)}</span>
+                      {probeData.ux !== undefined && probeData.uy !== undefined && (
+                        <span>
+                          u=({probeData.ux.toFixed(3)}, {probeData.uy.toFixed(3)})
+                        </span>
+                      )}
+                      <span>ω={probeData.vorticity.toFixed(4)}</span>
+                      <span>Δp={probeData.pressure.toFixed(4)}</span>
+                    </>
                   )}
-                  <span>ω={probeData.vorticity.toFixed(4)}</span>
-                  <span>Δp={probeData.pressure.toFixed(4)}</span>
                 </div>
               )}
             </div>
@@ -428,7 +510,7 @@ export function CanvasViewport({
 
         {/* Scientific 5-Tick Colorbar Scale */}
         <div
-          className="rounded-[2px] border px-3 py-2"
+          className="rounded-[2px] border px-3 py-1.5"
           style={{
             backgroundColor: "var(--bg-surface)",
             borderColor: "var(--border)",
@@ -461,7 +543,9 @@ export function CanvasViewport({
                       style={{ color: "var(--text-secondary)" }}
                     >
                       {formatTick(val)}
-                      {idx === ticks.length - 1 && units ? ` ${units}` : ""}
+                      {idx === ticks.length - 1 && displayScale.units
+                        ? ` ${displayScale.units}`
+                        : ""}
                     </span>
                   </div>
                 ))}

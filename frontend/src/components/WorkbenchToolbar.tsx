@@ -1,5 +1,7 @@
 import {
+  Camera,
   Crosshair,
+  Download,
   Eraser,
   Moon,
   Paintbrush,
@@ -11,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type {
+  AppMode,
   ConnectionStatus,
   RuntimeInfo,
   SessionState,
@@ -27,15 +30,18 @@ interface WorkbenchToolbarProps {
   runtime: RuntimeInfo | null;
   solver: SolverInfo | null;
   sessionState: SessionState;
+  mode: AppMode;
   theme: ThemeMode;
   toolMode: ToolMode;
   brushRadius: number;
+  onSelectMode: (mode: AppMode) => void;
   onTogglePause: () => void;
   onStepOnce: () => void;
   onReset: () => void;
   onSelectTool: (tool: ToolMode) => void;
   onSelectBrushRadius: (radius: number) => void;
   onClearObstacles: () => void;
+  onExportPng: () => void;
   onToggleTheme: () => void;
 }
 
@@ -44,15 +50,18 @@ export function WorkbenchToolbar({
   runtime,
   solver,
   sessionState,
+  mode,
   theme,
   toolMode,
   brushRadius,
+  onSelectMode,
   onTogglePause,
   onStepOnce,
   onReset,
   onSelectTool,
   onSelectBrushRadius,
   onClearObstacles,
+  onExportPng,
   onToggleTheme,
 }: WorkbenchToolbarProps) {
   const isConnected = status === "connected";
@@ -78,27 +87,52 @@ export function WorkbenchToolbar({
         borderColor: "var(--border)",
       }}
     >
-      {/* Left: Title + Transport Controls */}
-      <div className="flex items-center gap-2.5">
-        <div className="flex items-baseline gap-2">
-          <span
-            className="text-[13px] font-semibold tracking-tight"
-            style={{ color: "var(--text-primary)" }}
-          >
-            AeroLab
-          </span>
-          <span
-            className="hidden text-[11px] xl:inline"
-            style={{ color: "var(--text-muted)" }}
-          >
-            {solver?.label ?? "2D LBM (D2Q9)"}
-          </span>
+      {/* Left: Title + Global Mode Switch + Transport */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <span
+          className="text-[13px] font-semibold tracking-tight"
+          style={{ color: "var(--text-primary)" }}
+        >
+          AeroLab
+        </span>
+
+        {/* Global Mode Switch: Sandbox <-> Engineering SI */}
+        <div
+          className="flex overflow-hidden rounded-[3px] border"
+          style={{ borderColor: "var(--border)" }}
+        >
+          {(
+            [
+              ["sandbox", "Песочница"],
+              ["engineering", "Инженерный"],
+            ] as Array<[AppMode, string]>
+          ).map(([mId, mLabel], idx) => {
+            const active = mode === mId;
+            return (
+              <button
+                key={mId}
+                type="button"
+                onClick={() => onSelectMode(mId)}
+                className="h-7 px-2.5 text-[11.5px] transition-colors"
+                style={{
+                  backgroundColor: active
+                    ? "var(--accent)"
+                    : "var(--bg-control)",
+                  color: active ? "var(--accent-text)" : "var(--text-primary)",
+                  borderLeft: idx > 0 ? "1px solid var(--border)" : "none",
+                  fontWeight: active ? 600 : 400,
+                }}
+              >
+                {mLabel}
+              </button>
+            );
+          })}
         </div>
 
         <div className="h-4 w-px" style={{ backgroundColor: "var(--border)" }} />
 
         {isSteady ? (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <span
               className="font-mono-tabular rounded-[3px] border px-2 py-1 text-[11px]"
               style={{
@@ -107,7 +141,7 @@ export function WorkbenchToolbar({
                 color: "var(--text-secondary)",
               }}
             >
-              Стационарный расчёт
+              Стационарный
             </span>
             <button
               type="button"
@@ -121,7 +155,6 @@ export function WorkbenchToolbar({
               }}
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Пересчитать</span>
             </button>
           </div>
         ) : (
@@ -167,13 +200,12 @@ export function WorkbenchToolbar({
               }}
             >
               <StepForward className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Шаг</span>
             </button>
 
             <button
               type="button"
               onClick={onReset}
-              title="Сбросить поле скоростей и дыма"
+              title="Сбросить расчёт и историю"
               className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
               style={{
                 backgroundColor: "var(--bg-control)",
@@ -182,14 +214,13 @@ export function WorkbenchToolbar({
               }}
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Сброс</span>
             </button>
           </div>
         )}
       </div>
 
-      {/* Center: Interactive Sandbox Tools */}
-      <div className="flex items-center gap-2">
+      {/* Center: Interactive Tools + Engineering Exports */}
+      <div className="flex flex-wrap items-center gap-2">
         <div
           className="flex overflow-hidden rounded-[3px] border"
           style={{ borderColor: "var(--border)" }}
@@ -266,8 +297,8 @@ export function WorkbenchToolbar({
           <button
             type="button"
             onClick={onClearObstacles}
-            title="Удалить все препятствия в трубе"
-            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[12px] transition-colors"
+            title="Удалить все препятствия"
+            className="flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[11.5px] transition-colors"
             style={{
               backgroundColor: "var(--bg-control)",
               borderColor: "var(--border)",
@@ -275,15 +306,66 @@ export function WorkbenchToolbar({
             }}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Очистить</span>
+            <span className="hidden xl:inline">Очистить</span>
           </button>
         )}
+
+        {/* Export buttons (CSV / JSON / PNG) */}
+        <div className="h-4 w-px" style={{ backgroundColor: "var(--border)" }} />
+        <div className="flex items-center gap-1">
+          {mode === "engineering" && (
+            <>
+              <a
+                href="/api/export/csv"
+                download="aerolab_report.csv"
+                title="Скачать временной ряд сил и невязки в CSV"
+                className="font-mono-tabular flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[11px] transition-colors"
+                style={{
+                  backgroundColor: "var(--bg-control)",
+                  borderColor: "var(--border)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <Download className="h-3 w-3" />
+                CSV
+              </a>
+              <a
+                href="/api/export/json"
+                download="aerolab_report.json"
+                title="Скачать полный инженерный отчёт в JSON"
+                className="font-mono-tabular flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[11px] transition-colors"
+                style={{
+                  backgroundColor: "var(--bg-control)",
+                  borderColor: "var(--border)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <Download className="h-3 w-3" />
+                JSON
+              </a>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onExportPng}
+            title="Сохранить снимок текущего поля в PNG"
+            className="font-mono-tabular flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[11px] transition-colors"
+            style={{
+              backgroundColor: "var(--bg-control)",
+              borderColor: "var(--border)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <Camera className="h-3 w-3" />
+            PNG
+          </button>
+        </div>
       </div>
 
       {/* Right: Hardware indicator + Theme switch */}
       <div className="flex items-center gap-2.5 text-[12px]">
         <div
-          className="hidden items-center gap-1.5 lg:flex"
+          className="hidden items-center gap-1.5 xl:flex"
           style={{ color: "var(--text-secondary)" }}
         >
           <span

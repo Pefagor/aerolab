@@ -387,20 +387,58 @@ def _sf_extract_field_kernel(
 
 
 @ti.kernel
-def _sf_stats_kernel(
+def _sf_stats_and_forces_kernel(
     ux: ti.types.ndarray(dtype=ti.f32, ndim=2),
     uy: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    ux_prev: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy_prev: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    p: ti.types.ndarray(dtype=ti.f32, ndim=2),
     div: ti.types.ndarray(dtype=ti.f32, ndim=2),
     obs: ti.types.ndarray(dtype=ti.i32, ndim=2),
-    out_stats: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    nx: ti.i32,
+    ny: ti.i32,
+    col_stats: ti.types.ndarray(dtype=ti.f32, ndim=2),
 ):
-    out_stats[0] = 0.0
-    out_stats[1] = 0.0
-    for i, j in ux:
-        if obs[i, j] == 0:
-            s = ti.sqrt(ux[i, j] * ux[i, j] + uy[i, j] * uy[i, j])
-            ti.atomic_max(out_stats[0], s)
-            ti.atomic_max(out_stats[1], ti.abs(div[i, j]))
+    """Atomic-free per-column reduction for stats, residual, and pressure forces."""
+    for i in range(nx):
+        max_u = 0.0
+        max_div = 0.0
+        sum_fx = 0.0
+        sum_fy = 0.0
+        sum_d2 = 0.0
+        sum_u2 = 0.0
+        for j in range(ny):
+            if obs[i, j] == 0:
+                u = ux[i, j]
+                v = uy[i, j]
+                u2 = u * u + v * v
+                s = ti.sqrt(u2)
+                dv_abs = ti.abs(div[i, j])
+                du = u - ux_prev[i, j]
+                dv = v - uy_prev[i, j]
+                if s > max_u:
+                    max_u = s
+                if dv_abs > max_div:
+                    max_div = dv_abs
+                sum_d2 += du * du + dv * dv
+                sum_u2 += u2
+
+                if 1 <= i < nx - 1 and 1 <= j < ny - 1:
+                    pv = p[i, j]
+                    if obs[i + 1, j] != 0:
+                        sum_fx += pv
+                    if obs[i - 1, j] != 0:
+                        sum_fx -= pv
+                    if obs[i, j + 1] != 0:
+                        sum_fy += pv
+                    if obs[i, j - 1] != 0:
+                        sum_fy -= pv
+        col_stats[i, 0] = max_u
+        col_stats[i, 1] = max_div
+        col_stats[i, 2] = sum_fx
+        col_stats[i, 3] = sum_fy
+        col_stats[i, 4] = sum_d2
+        col_stats[i, 5] = sum_u2
 
 
 class StableFluids2DSolver(BaseSolver):
@@ -479,6 +517,8 @@ class StableFluids2DSolver(BaseSolver):
 
         self._ux_bufs: list[Any] = []
         self._uy_bufs: list[Any] = []
+        self._ux_prev_nd: Any = None
+        self._uy_prev_nd: Any = None
         self._p_bufs: list[Any] = []
         self._smoke_bufs: list[Any] = []
         self._rhs_nd: Any = None
@@ -488,6 +528,7 @@ class StableFluids2DSolver(BaseSolver):
         self._out_f32_nd: Any = None
         self._out_q_nd: Any = None
         self._stats_nd: Any = None
+        self._last_substeps: int = 1
 
         self._obstacle_np: np.ndarray = np.zeros((height, width), dtype=np.uint8)
         self._allocate_buffers(width, height)
@@ -506,6 +547,8 @@ class StableFluids2DSolver(BaseSolver):
             ti.ndarray(dtype=ti.f32, shape=(nx, ny)),
             ti.ndarray(dtype=ti.f32, shape=(nx, ny)),
         ]
+        self._ux_prev_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
+        self._uy_prev_nd = ti.ndarray(dtype=ti.f32, shape=(nx, ny))
         self._p_bufs = [
             ti.ndarray(dtype=ti.f32, shape=(nx, ny)),
             ti.ndarray(dtype=ti.f32, shape=(nx, ny)),
@@ -521,7 +564,7 @@ class StableFluids2DSolver(BaseSolver):
 
         self._out_f32_nd = ti.ndarray(dtype=ti.f32, shape=(ny, nx))
         self._out_q_nd = ti.ndarray(dtype=ti.i32, shape=(ny, nx))
-        self._stats_nd = ti.ndarray(dtype=ti.f32, shape=(2,))
+        self._stats_nd = ti.ndarray(dtype=ti.f32, shape=(nx, 6))
 
         self._vel_idx = 0
         self._p_idx = 0
@@ -553,6 +596,8 @@ class StableFluids2DSolver(BaseSolver):
             self.height,
             self._u_inlet,
         )
+        self._ux_prev_nd.copy_from(self._ux_bufs[0])
+        self._uy_prev_nd.copy_from(self._uy_bufs[0])
         ti.sync()
 
     def apply_preset(self, config: PresetConfig, *, reset_flow: bool = False) -> None:
@@ -646,6 +691,9 @@ class StableFluids2DSolver(BaseSolver):
     def step(self, substeps: int = 2) -> float:
         substeps = max(1, min(12, int(substeps)))
         t0 = time.perf_counter()
+        self._ux_prev_nd.copy_from(self._ux_bufs[self._vel_idx])
+        self._uy_prev_nd.copy_from(self._uy_bufs[self._vel_idx])
+        self._last_substeps = substeps
 
         for _ in range(substeps):
             # 1. RK2 Semi-Lagrangian velocity advection
@@ -823,26 +871,54 @@ class StableFluids2DSolver(BaseSolver):
         )
 
     def get_metrics(self) -> dict[str, Any]:
-        _sf_stats_kernel(
+        _sf_stats_and_forces_kernel(
             self._ux_bufs[self._vel_idx],
             self._uy_bufs[self._vel_idx],
+            self._ux_prev_nd,
+            self._uy_prev_nd,
+            self._p_bufs[self._p_idx],
             self._div_nd,
             self._obs_nd,
+            self.width,
+            self.height,
             self._stats_nd,
         )
         ti.sync()
-        max_u = float(self._stats_nd[0])
-        max_div = float(self._stats_nd[1])
+        stats_np = self._stats_nd.to_numpy()
+        max_u = float(stats_np[:, 0].max()) if stats_np.size else 0.0
+        max_div = float(stats_np[:, 1].max()) if stats_np.size else 0.0
+        fx_lat = float(stats_np[:, 2].sum()) if stats_np.size else 0.0
+        fy_lat = float(stats_np[:, 3].sum()) if stats_np.size else 0.0
+        sum_diff2 = max(0.0, float(stats_np[:, 4].sum())) if stats_np.size else 0.0
+        sum_u2 = max(0.0, float(stats_np[:, 5].sum())) if stats_np.size else 0.0
         if not math.isfinite(max_u):
             max_u = 0.0
         if not math.isfinite(max_div):
             max_div = 0.0
+
+        residual = math.sqrt(sum_diff2) / (
+            math.sqrt(sum_u2) * max(1, self._last_substeps) + 1e-8
+        )
+        q_ref = 0.5 * (self._u_inlet**2) * max(self._char_length, 1.0)
+        if self._solid_cells > 0 and q_ref > 1e-10:
+            cd = fx_lat / q_ref
+            cl = fy_lat / q_ref
+            l_over_d = cl / cd if abs(cd) > 1e-3 else 0.0
+        else:
+            cd, cl, l_over_d = 0.0, 0.0, 0.0
+
         eff_nu = max(self._viscosity, 0.005)
         reynolds = (self._u_inlet * self._char_length) / eff_nu
         return {
             "reynolds": round(reynolds, 1),
             "max_speed": round(max_u, 3),
             "max_div": round(max_div, 5),
+            "fx_lat": round(fx_lat, 4),
+            "fy_lat": round(fy_lat, 4),
+            "cd": round(cd, 4),
+            "cl": round(cl, 4),
+            "l_over_d": round(l_over_d, 3),
+            "residual": float(f"{residual:.3e}"),
             "solid_cells": self._solid_cells,
             "char_length": round(self._char_length, 1),
             "cells": self.width * self.height,

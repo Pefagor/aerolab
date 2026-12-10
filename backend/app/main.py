@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+import numpy as np
 
 from app.geometry.shapes_2d import PresetConfig, parse_naca4_code
 from app.protocol import encode_field_u8, encode_obstacle_u8
@@ -25,13 +30,75 @@ from app.solvers import (
     create_solver,
     list_available_solvers,
 )
+from app.units import (
+    FLUID_PRESETS_SI,
+    EngineeringConfig,
+    UnitMapping,
+    compute_unit_mapping,
+    sanitize_engineering_config,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
 
+def estimate_strouhal(
+    history: list[dict[str, Any]],
+    *,
+    char_length_m: float,
+    u_si: float,
+) -> float | None:
+    """Estimate Strouhal number St = f * L / U via Hann-windowed FFT of Cl(t)."""
+    if len(history) < 24 or u_si <= 1e-9 or char_length_m <= 1e-9:
+        return None
+    tail = history[-240:]
+    t_vals = np.array([float(pt["t_s"]) for pt in tail], dtype=np.float64)
+    cl_vals = np.array([float(pt["cl"]) for pt in tail], dtype=np.float64)
+
+    duration = float(t_vals[-1] - t_vals[0])
+    if duration <= 1e-9:
+        return None
+    amp = float(cl_vals.max() - cl_vals.min())
+    if amp < 0.06:
+        return None
+
+    # Resample onto a uniform grid to handle variable wall-clock telemetry cadence
+    n = len(tail)
+    t_uni = np.linspace(t_vals[0], t_vals[-1], n)
+    sig = np.interp(t_uni, t_vals, cl_vals)
+    sig = sig - float(sig.mean())
+    dt = duration / max(n - 1, 1)
+
+    window = np.hanning(n)
+    spec = np.abs(np.fft.rfft(sig * window))
+    freqs = np.fft.rfftfreq(n, d=dt)
+
+    # Restrict search to physically plausible shedding Strouhal band [0.05, 0.45]
+    st_grid = (freqs * char_length_m) / u_si
+    band = (st_grid >= 0.05) & (st_grid <= 0.45)
+    if not np.any(band):
+        return None
+
+    band_idx = np.where(band)[0]
+    peak_local = int(np.argmax(spec[band_idx]))
+    peak_idx = int(band_idx[peak_local])
+
+    # Parabolic interpolation around FFT bin peak for sub-bin frequency precision
+    peak_freq = float(freqs[peak_idx])
+    if 0 < peak_idx < len(spec) - 1:
+        y0, y1, y2 = float(spec[peak_idx - 1]), float(spec[peak_idx]), float(spec[peak_idx + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-12:
+            delta = 0.5 * (y0 - y2) / denom
+            df = float(freqs[1] - freqs[0])
+            peak_freq = float(freqs[peak_idx] + np.clip(delta, -0.5, 0.5) * df)
+
+    st = (peak_freq * char_length_m) / u_si
+    return round(st, 4) if 0.04 < st < 0.50 else None
+
+
 class SimulationSession:
-    """Per-connection simulation controller wrapping a swappable solver instance."""
+    """Per-connection simulation controller with sandbox & SI engineering modes."""
 
     def __init__(self, solver: BaseSolver, runtime: RuntimeInfo) -> None:
         self.solver = solver
@@ -47,8 +114,83 @@ class SimulationSession:
         self.needs_telemetry_push: bool = True
         self.has_custom_brush: bool = False
 
+        # Stage 4: Global Mode & SI Engineering state
+        self.mode: str = "sandbox"  # "sandbox" | "engineering"
+        self.eng_config: EngineeringConfig = EngineeringConfig()
+        self.unit_mapping: UnitMapping = self._recompute_units()
+        self.history: deque[dict[str, Any]] = deque(maxlen=360)
+        self.last_metrics: dict[str, Any] = {}
+
+    def _char_length_cells(self) -> float:
+        return float(getattr(self.solver, "_char_length", max(16.0, 0.22 * self.solver.height)))
+
+    def _recompute_units(self) -> UnitMapping:
+        self.unit_mapping = compute_unit_mapping(
+            self.eng_config,
+            char_length_cells=self._char_length_cells(),
+            solver_name=self.solver.name,
+        )
+        return self.unit_mapping
+
+    def apply_engineering_to_solver(self, *, reset_flow: bool = False) -> None:
+        """Apply SI-derived lattice u_inlet & viscosity when in engineering mode."""
+        mapping = self._recompute_units()
+        if self.mode != "engineering":
+            return
+        if isinstance(self.solver, (Lbm2DSolver, StableFluids2DSolver)):
+            self.solver.set_params(
+                {
+                    "u_inlet": mapping.u_lat,
+                    "viscosity": mapping.nu_lat,
+                }
+            )
+        if reset_flow:
+            self.solver.reset()
+            self.history.clear()
+
+    def clear_history(self) -> None:
+        self.history.clear()
+
+    def set_mode(self, mode: str) -> None:
+        normalized = "engineering" if mode == "engineering" else "sandbox"
+        if normalized == self.mode:
+            return
+        self.mode = normalized
+        self._recompute_units()
+        self.history.clear()
+        if self.mode == "engineering":
+            self.apply_engineering_to_solver(reset_flow=False)
+        self.needs_single_frame = True
+        self.needs_telemetry_push = True
+
+    def set_engineering(self, raw_cfg: dict[str, Any], *, apply_benchmark: bool = False) -> None:
+        self.eng_config = sanitize_engineering_config(raw_cfg, self.eng_config)
+        if apply_benchmark and self.eng_config.fluid_preset == "benchmark_re100":
+            # Textbook Re = 100 circular cylinder with low channel blockage (D/H = 9%)
+            if self.solver.name not in ("lbm_2d", "lbm_les_2d"):
+                self.switch_solver("lbm_2d")
+            if isinstance(self.solver, Lbm2DSolver):
+                self.solver.apply_preset(
+                    PresetConfig(
+                        preset="cylinder",
+                        size_ratio=0.09,
+                        center_x_ratio=0.22,
+                        center_y_ratio=0.50,
+                    ),
+                    reset_flow=False,
+                )
+                self.has_custom_brush = False
+                self.needs_obstacle_sync = True
+
+        self._recompute_units()
+        self.history.clear()
+        if self.mode == "engineering":
+            self.apply_engineering_to_solver(reset_flow=apply_benchmark)
+        self.needs_single_frame = True
+        self.needs_telemetry_push = True
+
     def switch_solver(self, new_name: str) -> None:
-        """Swap the active solver while preserving grid size, preset, and custom mask."""
+        """Swap the active solver while preserving grid size, preset, mode, and custom mask."""
         if new_name == self.solver.name:
             return
 
@@ -64,16 +206,20 @@ class SimulationSession:
 
         new_solver = create_solver(new_name, width=old_w, height=old_h)
 
-        # Preserve geometry preset across all 4 solvers so users can directly compare methods
         if isinstance(new_solver, (Lbm2DSolver, StableFluids2DSolver, Panel2DSolver)):
             new_solver.apply_preset(old_preset, reset_flow=True)
 
-        # Preserve freehand brush obstacles when switching between grid-based solvers
         if self.has_custom_brush and new_solver.supports_brush and old_solver.supports_brush:
             new_solver.set_obstacle(old_mask)
 
         self.solver = new_solver
         self.substeps = new_solver.default_substeps
+        self.history.clear()
+
+        if self.mode == "engineering":
+            self.apply_engineering_to_solver(reset_flow=True)
+        else:
+            self._recompute_units()
 
         valid_fields = {f.name for f in new_solver.supported_fields}
         if old_field in valid_fields:
@@ -85,20 +231,28 @@ class SimulationSession:
         self.needs_single_frame = True
         self.needs_telemetry_push = True
 
+    def build_engineering_payload(self) -> dict[str, Any]:
+        return {
+            "config": asdict(self.eng_config),
+            "mapping": self.unit_mapping.to_dict(),
+        }
+
     def build_state_payload(self) -> dict[str, Any]:
         return {
+            "mode": self.mode,
             "active_field": self.active_field,
             "paused": self.paused,
             "target_fps": self.target_fps,
             "substeps": self.substeps,
             "params": self.solver.get_params(),
+            "engineering": self.build_engineering_payload(),
         }
 
     def build_hello(self) -> dict[str, Any]:
         return {
             "type": "hello",
             "protocol_version": 1,
-            "stage": 3,
+            "stage": 4,
             "runtime": {
                 "arch": self.runtime.arch,
                 "device_label": self.runtime.device_label,
@@ -110,6 +264,114 @@ class SimulationSession:
             "available_solvers": list_available_solvers(),
             "solver": self.solver.get_info(),
             "state": self.build_state_payload(),
+            "history": list(self.history),
+        }
+
+    def record_telemetry_snapshot(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Collect solver metrics, convert forces to SI, and append to history."""
+        metrics = self.solver.get_metrics()
+        self.last_metrics = metrics
+        mapping = self._recompute_units()
+
+        cd = float(metrics.get("cd", 0.0))
+        cl = float(metrics.get("cl", 0.0))
+        l_over_d = float(metrics.get("l_over_d", 0.0))
+        residual = float(metrics.get("residual", 0.0))
+
+        # Exact SI aerodynamic forces per unit span [N/m]: F = q_dyn * L_ref * C_force
+        q_l = mapping.q_dyn_si * self.eng_config.length_si
+        fx_si = cd * q_l
+        fy_si = cl * q_l
+        t_s = self.solver.step_count * mapping.dt_s
+
+        point: dict[str, Any] | None = None
+        should_record = (
+            (not self.paused and not self.solver.is_steady)
+            or (self.solver.is_steady and len(self.history) == 0)
+            or (len(self.history) == 0 and self.solver.step_count > 0)
+        )
+        if should_record:
+            point = {
+                "step": self.solver.step_count,
+                "t_s": round(t_s, 5),
+                "cd": round(cd, 4),
+                "cl": round(cl, 4),
+                "l_over_d": round(l_over_d, 3),
+                "fx_si": round(fx_si, 4),
+                "fy_si": round(fy_si, 4),
+                "residual": residual,
+            }
+            if not self.history or self.history[-1]["step"] != point["step"]:
+                self.history.append(point)
+            else:
+                self.history[-1] = point
+
+        hist_list = list(self.history)
+        window = hist_list[-30:] if hist_list else []
+        if window:
+            cd_avg = sum(p["cd"] for p in window) / len(window)
+            cl_avg = sum(p["cl"] for p in window) / len(window)
+            ld_avg = cl_avg / cd_avg if abs(cd_avg) > 1e-3 else 0.0
+        else:
+            cd_avg, cl_avg, ld_avg = cd, cl, l_over_d
+
+        strouhal = estimate_strouhal(
+            hist_list,
+            char_length_m=self.eng_config.length_si,
+            u_si=self.eng_config.u_si,
+        )
+
+        enriched = dict(metrics)
+        enriched.update(
+            {
+                "fx_si": round(fx_si, 4),
+                "fy_si": round(fy_si, 4),
+                "cd_avg": round(cd_avg, 4),
+                "cl_avg": round(cl_avg, 4),
+                "l_over_d_avg": round(ld_avg, 3),
+                "sim_time_s": round(t_s, 4),
+                "strouhal": strouhal,
+            }
+        )
+        return enriched, point
+
+    def build_export_report(self) -> dict[str, Any]:
+        """Build structured JSON engineering report."""
+        hist_list = list(self.history)
+        window = hist_list[-40:] if hist_list else []
+        cd_avg = sum(p["cd"] for p in window) / len(window) if window else 0.0
+        cl_avg = sum(p["cl"] for p in window) / len(window) if window else 0.0
+        fx_avg = sum(p["fx_si"] for p in window) / len(window) if window else 0.0
+        fy_avg = sum(p["fy_si"] for p in window) / len(window) if window else 0.0
+        strouhal = estimate_strouhal(
+            hist_list,
+            char_length_m=self.eng_config.length_si,
+            u_si=self.eng_config.u_si,
+        )
+        return {
+            "application": "AeroLab",
+            "stage": 4,
+            "mode": self.mode,
+            "runtime": {
+                "arch": self.runtime.arch,
+                "device_label": self.runtime.device_label,
+                "taichi_version": self.runtime.taichi_version,
+            },
+            "solver": self.solver.get_info(),
+            "params": self.solver.get_params(),
+            "engineering": self.build_engineering_payload(),
+            "summary": {
+                "step": self.solver.step_count,
+                "samples": len(hist_list),
+                "cd_avg": round(cd_avg, 4),
+                "cl_avg": round(cl_avg, 4),
+                "l_over_d_avg": round(cl_avg / cd_avg, 3) if abs(cd_avg) > 1e-3 else 0.0,
+                "fx_si_avg_N_per_m": round(fx_avg, 4),
+                "fy_si_avg_N_per_m": round(fy_avg, 4),
+                "strouhal": strouhal,
+                "last_residual": hist_list[-1]["residual"] if hist_list else None,
+            },
+            "history": hist_list,
         }
 
 
@@ -121,11 +383,12 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         runtime = init_taichi()
         app.state.runtime = runtime
         app.state.default_solver = create_solver(default_solver_name, width=384, height=192)
+        app.state.active_session = None
         yield
 
     app = FastAPI(
         title="AeroLab Simulation Server",
-        version="0.3.0",
+        version="0.4.0",
         lifespan=lifespan,
     )
 
@@ -148,7 +411,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         solver: BaseSolver | None = getattr(app.state, "default_solver", None)
         return {
             "status": "ok",
-            "stage": 3,
+            "stage": 4,
             "runtime": {
                 "arch": runtime.arch,
                 "device_label": runtime.device_label,
@@ -158,8 +421,68 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                 "machine": runtime.machine,
             },
             "available_solvers": list_available_solvers(),
+            "fluid_presets": {k: asdict(v) for k, v in FLUID_PRESETS_SI.items()},
             "solver": solver.get_info() if solver else None,
         }
+
+    def _get_export_session() -> SimulationSession:
+        active: SimulationSession | None = getattr(app.state, "active_session", None)
+        if active is not None:
+            return active
+        runtime = getattr(app.state, "runtime", None) or get_runtime_info()
+        solver: BaseSolver = getattr(app.state, "default_solver", None) or create_solver(
+            default_solver_name, width=384, height=192
+        )
+        sess = SimulationSession(solver=solver, runtime=runtime)
+        sess.record_telemetry_snapshot()
+        return sess
+
+    @app.get("/api/export/json")
+    async def export_json() -> Response:
+        sess = _get_export_session()
+        async with sess.lock:
+            report = sess.build_export_report()
+        return JSONResponse(
+            content=report,
+            headers={"Content-Disposition": 'attachment; filename="aerolab_report.json"'},
+        )
+
+    @app.get("/api/export/csv")
+    async def export_csv() -> Response:
+        sess = _get_export_session()
+        async with sess.lock:
+            report = sess.build_export_report()
+
+        buf = io.StringIO()
+        eng = report["engineering"]["config"]
+        mp = report["engineering"]["mapping"]
+        buf.write(
+            f"# AeroLab Report | solver={report['solver']['name']} | mode={report['mode']} "
+            f"| U={eng['u_si']} m/s | rho={eng['rho_si']} kg/m^3 | nu={eng['nu_si']} m^2/s "
+            f"| L={eng['length_si']} m | Re_target={mp['re_target']} | Re_eff={mp['re_effective']}\n"
+        )
+        writer = csv.writer(buf)
+        writer.writerow(
+            ["step", "time_s", "fx_N_per_m", "fy_N_per_m", "cd", "cl", "l_over_d", "residual"]
+        )
+        for pt in report["history"]:
+            writer.writerow(
+                [
+                    pt["step"],
+                    pt["t_s"],
+                    pt["fx_si"],
+                    pt["fy_si"],
+                    pt["cd"],
+                    pt["cl"],
+                    pt["l_over_d"],
+                    pt["residual"],
+                ]
+            )
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="aerolab_report.csv"'},
+        )
 
     @app.websocket("/ws/sim")
     async def simulation_ws(websocket: WebSocket) -> None:
@@ -169,6 +492,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             default_solver_name, width=384, height=192
         )
         session = SimulationSession(solver=solver, runtime=runtime)
+        app.state.active_session = session
 
         await websocket.send_json(session.build_hello())
 
@@ -209,19 +533,22 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             encode_ms: float,
             frame_bytes: int,
         ) -> None:
-            metrics = session.solver.get_metrics()
+            enriched, point = session.record_telemetry_snapshot()
             await websocket.send_json(
                 {
                     "type": "telemetry",
                     "step": session.solver.step_count,
                     "grid": [session.solver.width, session.solver.height],
+                    "mode": session.mode,
                     "paused": session.paused,
                     "active_field": session.active_field,
                     "server_fps": round(server_fps, 1),
                     "compute_ms": round(compute_ms, 3),
                     "encode_ms": round(encode_ms, 3),
                     "frame_bytes": frame_bytes,
-                    "metrics": metrics,
+                    "metrics": enriched,
+                    "engineering": session.build_engineering_payload(),
+                    "history_point": point,
                 }
             )
             session.needs_telemetry_push = False
@@ -251,11 +578,38 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     y = int(msg.get("y", 0))
                     async with session.lock:
                         sample = session.solver.probe(x, y)
+                        mp = session.unit_mapping
+                        if session.mode == "engineering":
+                            sample["speed_si"] = round(float(sample.get("speed", 0.0)) * mp.vel_scale, 3)
+                            if "ux" in sample and "uy" in sample:
+                                sample["ux_si"] = round(float(sample["ux"]) * mp.vel_scale, 3)
+                                sample["uy_si"] = round(float(sample["uy"]) * mp.vel_scale, 3)
+                            sample["pressure_si"] = round(
+                                float(sample.get("pressure", 0.0)) * mp.pressure_scale, 2
+                            )
+                            sample["vorticity_si"] = round(
+                                float(sample.get("vorticity", 0.0)) * mp.vorticity_scale, 2
+                            )
                     await websocket.send_json({"type": "probe_result", "data": sample})
                     continue
 
                 async with session.lock:
-                    if msg_type == "set_solver":
+                    if msg_type == "set_mode":
+                        session.set_mode(str(msg.get("mode", "sandbox")))
+                        await websocket.send_json(session.build_hello())
+
+                    elif msg_type == "set_engineering":
+                        cfg_raw = msg.get("config") or {}
+                        apply_bench = bool(msg.get("apply_benchmark", False))
+                        session.set_engineering(cfg_raw, apply_benchmark=apply_bench)
+                        app.state.default_solver = session.solver
+                        await websocket.send_json(session.build_hello())
+
+                    elif msg_type == "clear_history":
+                        session.clear_history()
+                        await websocket.send_json({"type": "history_cleared"})
+
+                    elif msg_type == "set_solver":
                         target = str(msg.get("solver", "lbm_2d"))
                         session.switch_solver(target)
                         app.state.default_solver = session.solver
@@ -281,6 +635,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             session.needs_obstacle_sync = True
                             if session.paused:
                                 session.solver.step(substeps=1)
+                        session._recompute_units()
                         session.needs_single_frame = True
                         session.needs_telemetry_push = True
                         await websocket.send_json(
@@ -323,6 +678,11 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             reset_flow = bool(msg.get("reset_flow", False))
                             session.solver.apply_preset(cfg, reset_flow=reset_flow)
                             session.has_custom_brush = False
+                            session.history.clear()
+                            if session.mode == "engineering":
+                                session.apply_engineering_to_solver(reset_flow=False)
+                            else:
+                                session._recompute_units()
                             session.needs_obstacle_sync = True
                             session.needs_single_frame = True
                             session.needs_telemetry_push = True
@@ -330,6 +690,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                 {
                                     "type": "state_ack",
                                     "state": session.build_state_payload(),
+                                    "history_cleared": True,
                                 }
                             )
 
@@ -337,6 +698,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                         if isinstance(session.solver, (Lbm2DSolver, StableFluids2DSolver)):
                             session.solver.clear_obstacles()
                             session.has_custom_brush = False
+                            session.history.clear()
                             session.needs_obstacle_sync = True
                             session.needs_single_frame = True
                             session.needs_telemetry_push = True
@@ -344,6 +706,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                 {
                                     "type": "state_ack",
                                     "state": session.build_state_payload(),
+                                    "history_cleared": True,
                                 }
                             )
 
@@ -352,6 +715,11 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                         height = int(msg.get("height", session.solver.height))
                         session.solver.resize(width, height)
                         session.has_custom_brush = False
+                        session.history.clear()
+                        if session.mode == "engineering":
+                            session.apply_engineering_to_solver(reset_flow=True)
+                        else:
+                            session._recompute_units()
                         session.needs_obstacle_sync = True
                         session.needs_single_frame = True
                         session.needs_telemetry_push = True
@@ -359,9 +727,11 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
 
                     elif msg_type == "reset":
                         session.solver.reset()
+                        session.history.clear()
                         session.needs_obstacle_sync = True
                         session.needs_single_frame = True
                         session.needs_telemetry_push = True
+                        await websocket.send_json({"type": "history_cleared"})
 
                     elif msg_type == "step_once":
                         session.paused = True

@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AppMode,
   BinaryFrame,
   ColormapId,
   ConnectionStatus,
+  EngineeringConfig,
+  EngineeringPayload,
+  HistoryPoint,
   ProbeData,
   RuntimeInfo,
   SessionState,
@@ -13,11 +17,13 @@ import type {
 } from "./api/types";
 import { type PresetUpdatePayload, SimWebSocketClient } from "./api/wsClient";
 import { ControlPanel } from "./components/ControlPanel";
+import { EngineeringDock } from "./components/EngineeringDock";
 import { StatusBar } from "./components/StatusBar";
 import { type ThemeMode, WorkbenchToolbar } from "./components/WorkbenchToolbar";
 import { CanvasViewport } from "./viewport2d/CanvasViewport";
 
 const INITIAL_SESSION_STATE: SessionState = {
+  mode: "sandbox",
   active_field: "vorticity",
   paused: false,
   target_fps: 60,
@@ -74,7 +80,10 @@ function paintLocalCapsule(
         const oy = row - y0;
         dist2 = ox * ox + oy * oy;
       } else {
-        const t = Math.max(0, Math.min(1, ((col - x0) * dx + (row - y0) * dy) / segLen2));
+        const t = Math.max(
+          0,
+          Math.min(1, ((col - x0) * dx + (row - y0) * dy) / segLen2),
+        );
         const px = x0 + t * dx;
         const py = y0 + t * dy;
         const ox = col - px;
@@ -94,6 +103,9 @@ export function App() {
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [availableSolvers, setAvailableSolvers] = useState<SolverCatalogItem[]>([]);
   const [solver, setSolver] = useState<SolverInfo | null>(null);
+  const [mode, setMode] = useState<AppMode>("sandbox");
+  const [engineering, setEngineering] = useState<EngineeringPayload | null>(null);
+  const [history, setHistory] = useState<HistoryPoint[]>([]);
   const [sessionState, setSessionState] = useState<SessionState>(INITIAL_SESSION_STATE);
   const [telemetry, setTelemetry] = useState<TelemetryMessage | null>(null);
   const [probeData, setProbeData] = useState<ProbeData | null>(null);
@@ -107,10 +119,12 @@ export function App() {
   const [renderFps, setRenderFps] = useState<number>(0);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [bandwidthMBps, setBandwidthMBps] = useState<number>(0);
-  const [frameVersion, setFrameVersion] = useState<number>(0);
+  const [hasFrame, setHasFrame] = useState<boolean>(false);
 
   const latestFieldRef = useRef<BinaryFrame | null>(null);
   const latestObstacleRef = useRef<BinaryFrame | null>(null);
+  const canvasExportRef = useRef<HTMLCanvasElement | null>(null);
+  const paintTriggerRef = useRef<(() => void) | null>(null);
   const clientRef = useRef<SimWebSocketClient | null>(null);
   const lastSolverNameRef = useRef<string>("");
 
@@ -139,6 +153,15 @@ export function App() {
         }
         setSolver(hello.solver);
         setSessionState(hello.state);
+        if (hello.state.mode) {
+          setMode(hello.state.mode);
+        }
+        if (hello.state.engineering) {
+          setEngineering(hello.state.engineering);
+        }
+        if (hello.history) {
+          setHistory(hello.history);
+        }
         if (hello.solver.supports_brush === false) {
           setToolMode("probe");
         }
@@ -152,12 +175,19 @@ export function App() {
           }
         }
       },
-      onStateAck: (state) => {
+      onStateAck: (state, historyCleared) => {
         setSessionState(state);
+        if (state.mode) setMode(state.mode);
+        if (state.engineering) setEngineering(state.engineering);
+        if (historyCleared) setHistory([]);
+      },
+      onHistoryCleared: () => {
+        setHistory([]);
       },
       onFieldFrame: (frame) => {
         latestFieldRef.current = frame;
-        setFrameVersion((v) => v + 1);
+        paintTriggerRef.current?.();
+        setHasFrame((prev) => (prev ? prev : true));
 
         const stats = statsWindowRef.current;
         stats.frames += 1;
@@ -177,10 +207,23 @@ export function App() {
           ...frame,
           payload: new Uint8Array(frame.payload),
         };
-        setFrameVersion((v) => v + 1);
+        paintTriggerRef.current?.();
       },
       onTelemetry: (tel) => {
         setTelemetry(tel);
+        if (tel.engineering) {
+          setEngineering(tel.engineering);
+        }
+        if (tel.history_point) {
+          const pt = tel.history_point;
+          setHistory((prev) => {
+            if (prev.length > 0 && prev[prev.length - 1].step === pt.step) {
+              return [...prev.slice(0, -1), pt];
+            }
+            const next = [...prev, pt];
+            return next.length > 360 ? next.slice(next.length - 360) : next;
+          });
+        }
         if (tel.paused) {
           setRenderFps(0);
           setBandwidthMBps(0);
@@ -204,6 +247,25 @@ export function App() {
     [solver, sessionState.active_field],
   );
 
+  const handleSelectMode = useCallback((nextMode: AppMode) => {
+    setMode(nextMode);
+    setHistory([]);
+    clientRef.current?.setMode(nextMode);
+  }, []);
+
+  const handleUpdateEngineering = useCallback(
+    (cfg: Partial<EngineeringConfig>, applyBenchmark = false) => {
+      setHistory([]);
+      clientRef.current?.setEngineering(cfg, applyBenchmark);
+    },
+    [],
+  );
+
+  const handleClearHistory = useCallback(() => {
+    setHistory([]);
+    clientRef.current?.clearHistory();
+  }, []);
+
   const handleTogglePause = useCallback(() => {
     const nextPaused = !sessionState.paused;
     setSessionState((prev) => ({ ...prev, paused: nextPaused }));
@@ -216,6 +278,7 @@ export function App() {
   }, []);
 
   const handleReset = useCallback(() => {
+    setHistory([]);
     clientRef.current?.reset();
   }, []);
 
@@ -226,6 +289,7 @@ export function App() {
   const handleSelectSolver = useCallback((solverName: string) => {
     setRenderFps(0);
     setBandwidthMBps(0);
+    setHistory([]);
     clientRef.current?.setSolver(solverName);
   }, []);
 
@@ -252,6 +316,7 @@ export function App() {
         ...(payload.size_ratio !== undefined ? { size_ratio: payload.size_ratio } : {}),
       },
     }));
+    setHistory([]);
     clientRef.current?.setPreset(payload);
   }, []);
 
@@ -267,7 +332,7 @@ export function App() {
       const obs = latestObstacleRef.current;
       if (obs) {
         paintLocalCapsule(obs.payload, obs.width, obs.height, x0, y0, x1, y1, radius, erase);
-        setFrameVersion((v) => v + 1);
+        paintTriggerRef.current?.();
       }
       clientRef.current?.brush(x0, y0, x1, y1, radius, erase);
     },
@@ -278,12 +343,25 @@ export function App() {
     const obs = latestObstacleRef.current;
     if (obs) {
       obs.payload.fill(0);
-      setFrameVersion((v) => v + 1);
+      paintTriggerRef.current?.();
     }
+    setHistory([]);
     clientRef.current?.clearObstacles();
   }, []);
 
+  const handleExportPng = useCallback(() => {
+    const srcCanvas = canvasExportRef.current;
+    if (!srcCanvas) return;
+    const dataUrl = srcCanvas.toDataURL("image/png");
+    const link = document.createElement("a");
+    const step = telemetry?.step ?? 0;
+    link.download = `aerolab_${solver?.name ?? "sim"}_${sessionState.active_field}_step${step}.png`;
+    link.href = dataUrl;
+    link.click();
+  }, [solver?.name, sessionState.active_field, telemetry?.step]);
+
   const handleResize = useCallback((width: number, height: number) => {
+    setHistory([]);
     clientRef.current?.resize(width, height);
   }, []);
 
@@ -331,39 +409,59 @@ export function App() {
         runtime={runtime}
         solver={solver}
         sessionState={sessionState}
+        mode={mode}
         theme={theme}
         toolMode={toolMode}
         brushRadius={brushRadius}
+        onSelectMode={handleSelectMode}
         onTogglePause={handleTogglePause}
         onStepOnce={handleStepOnce}
         onReset={handleReset}
         onSelectTool={setToolMode}
         onSelectBrushRadius={setBrushRadius}
         onClearObstacles={handleClearObstacles}
+        onExportPng={handleExportPng}
         onToggleTheme={handleToggleTheme}
       />
 
       <main className="flex flex-1 flex-col lg:min-h-0 lg:flex-row">
-        <CanvasViewport
-          latestFieldRef={latestFieldRef}
-          latestObstacleRef={latestObstacleRef}
-          frameVersion={frameVersion}
-          colormapId={colormapId}
-          smoothRendering={smoothRendering}
-          showObstacle={showObstacle}
-          fieldSpec={activeFieldSpec}
-          probeData={probeData}
-          toolMode={toolMode}
-          brushRadius={brushRadius}
-          onBrushStroke={handleBrushStroke}
-          onProbeRequest={handleProbeRequest}
-          onProbeLeave={handleProbeLeave}
-        />
+        {/* Center Column: 2D Viewport + Engineering Live Charts Dock */}
+        <div className="flex min-w-0 flex-1 flex-col lg:min-h-0">
+          <CanvasViewport
+            latestFieldRef={latestFieldRef}
+            latestObstacleRef={latestObstacleRef}
+            canvasExportRef={canvasExportRef}
+            paintTriggerRef={paintTriggerRef}
+            hasFrame={hasFrame}
+            mode={mode}
+            unitMapping={engineering?.mapping}
+            colormapId={colormapId}
+            smoothRendering={smoothRendering}
+            showObstacle={showObstacle}
+            fieldSpec={activeFieldSpec}
+            probeData={probeData}
+            toolMode={toolMode}
+            brushRadius={brushRadius}
+            onBrushStroke={handleBrushStroke}
+            onProbeRequest={handleProbeRequest}
+            onProbeLeave={handleProbeLeave}
+          />
+
+          {mode === "engineering" && (
+            <EngineeringDock
+              history={history}
+              telemetry={telemetry}
+              onClearHistory={handleClearHistory}
+            />
+          )}
+        </div>
 
         <ControlPanel
           availableSolvers={availableSolvers}
           solver={solver}
           runtime={runtime}
+          mode={mode}
+          engineering={engineering}
           sessionState={sessionState}
           telemetry={telemetry}
           colormapId={colormapId}
@@ -373,6 +471,7 @@ export function App() {
           onSelectField={handleSelectField}
           onSelectColormap={setColormapId}
           onSelectPreset={handleSelectPreset}
+          onUpdateEngineering={handleUpdateEngineering}
           onResize={handleResize}
           onParamChange={handleParamChange}
           onToggleSmooth={setSmoothRendering}
@@ -384,6 +483,7 @@ export function App() {
         status={status}
         runtime={runtime}
         solver={solver}
+        mode={mode}
         renderFps={renderFps}
         rttMs={rttMs}
         bandwidthMBps={bandwidthMBps}

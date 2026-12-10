@@ -1,6 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
+  AppMode,
   ColormapId,
+  EngineeringConfig,
+  EngineeringPayload,
+  FluidPresetId,
   PresetId,
   RuntimeInfo,
   SessionState,
@@ -26,12 +30,24 @@ const GEOMETRY_PRESETS: Array<{ id: PresetId; label: string }> = [
   { id: "empty", label: "Пусто" },
 ];
 
+const FLUID_PRESETS: Array<{
+  id: FluidPresetId;
+  label: string;
+  applyBenchmark?: boolean;
+}> = [
+  { id: "air", label: "Воздух 20°C" },
+  { id: "water", label: "Вода 20°C" },
+  { id: "benchmark_re100", label: "Эталон Re=100", applyBenchmark: true },
+];
+
 const NACA_QUICK_CODES = ["0012", "2412", "4412", "0018"];
 
 interface ControlPanelProps {
   availableSolvers: SolverCatalogItem[];
   solver: SolverInfo | null;
   runtime: RuntimeInfo | null;
+  mode: AppMode;
+  engineering: EngineeringPayload | null;
   sessionState: SessionState;
   telemetry: TelemetryMessage | null;
   colormapId: ColormapId;
@@ -41,6 +57,10 @@ interface ControlPanelProps {
   onSelectField: (fieldName: string) => void;
   onSelectColormap: (id: ColormapId) => void;
   onSelectPreset: (payload: PresetUpdatePayload) => void;
+  onUpdateEngineering: (
+    cfg: Partial<EngineeringConfig>,
+    applyBenchmark?: boolean,
+  ) => void;
   onResize: (width: number, height: number) => void;
   onParamChange: (patch: Record<string, number | boolean | string>) => void;
   onToggleSmooth: (val: boolean) => void;
@@ -72,6 +92,8 @@ export function ControlPanel({
   availableSolvers,
   solver,
   runtime,
+  mode,
+  engineering,
   sessionState,
   telemetry,
   colormapId,
@@ -81,6 +103,7 @@ export function ControlPanel({
   onSelectField,
   onSelectColormap,
   onSelectPreset,
+  onUpdateEngineering,
   onResize,
   onParamChange,
   onToggleSmooth,
@@ -92,6 +115,7 @@ export function ControlPanel({
   const isLes = solverName === "lbm_les_2d";
   const isStable = solverName === "stable_2d";
   const isPanel = solverName === "panel_2d";
+  const isEng = mode === "engineering";
 
   const activeWidth = solver?.width ?? 384;
   const activeHeight = solver?.height ?? 192;
@@ -112,6 +136,45 @@ export function ControlPanel({
 
   const [customNaca, setCustomNaca] = useState<string>("");
 
+  // Local editable SI form fields synced from server engineering config
+  const engCfg = engineering?.config;
+  const engMap = engineering?.mapping;
+  const [siU, setSiU] = useState<string>(String(engCfg?.u_si ?? 10));
+  const [siRho, setSiRho] = useState<string>(String(engCfg?.rho_si ?? 1.225));
+  const [siNu, setSiNu] = useState<string>(String(engCfg?.nu_si ?? 1.516e-5));
+  const [siLen, setSiLen] = useState<string>(String(engCfg?.length_si ?? 0.1));
+
+  useEffect(() => {
+    if (!engCfg) return;
+    setSiU(String(engCfg.u_si));
+    setSiRho(String(engCfg.rho_si));
+    setSiNu(engCfg.nu_si < 0.001 ? engCfg.nu_si.toExponential(3) : String(engCfg.nu_si));
+    setSiLen(String(engCfg.length_si));
+  }, [engCfg?.u_si, engCfg?.rho_si, engCfg?.nu_si, engCfg?.length_si]);
+
+  const handleApplySi = (e: React.FormEvent) => {
+    e.preventDefault();
+    const uVal = parseFloat(siU);
+    const rhoVal = parseFloat(siRho);
+    const nuVal = parseFloat(siNu);
+    const lenVal = parseFloat(siLen);
+    if (
+      !Number.isFinite(uVal) ||
+      !Number.isFinite(rhoVal) ||
+      !Number.isFinite(nuVal) ||
+      !Number.isFinite(lenVal)
+    ) {
+      return;
+    }
+    onUpdateEngineering({
+      u_si: uVal,
+      rho_si: rhoVal,
+      nu_si: nuVal,
+      length_si: lenVal,
+      fluid_preset: "custom",
+    });
+  };
+
   const applyPresetPatch = (patch: Partial<PresetUpdatePayload>) => {
     onSelectPreset({
       preset: patch.preset ?? activePreset,
@@ -123,7 +186,7 @@ export function ControlPanel({
   };
 
   const metrics = telemetry?.metrics;
-  const reynolds = metrics?.reynolds;
+  const reynolds = isEng ? (engMap?.re_effective ?? metrics?.reynolds) : metrics?.reynolds;
   const tau = metrics?.tau;
   const maxNuT = metrics?.max_nu_t;
   const maxSpeed = metrics?.max_speed;
@@ -150,10 +213,7 @@ export function ControlPanel({
             ? `${metrics.cp_min.toFixed(2)} / ${metrics.cp_max.toFixed(2)}`
             : "—",
         ],
-        [
-          "Расчёт поля",
-          telemetry ? `${telemetry.compute_ms.toFixed(2)} мс` : "—",
-        ],
+        ["Расчёт поля", telemetry ? `${telemetry.compute_ms.toFixed(2)} мс` : "—"],
       ]
     : isStable
       ? [
@@ -161,12 +221,6 @@ export function ControlPanel({
           ["Макс. |u|", maxSpeed !== undefined ? `${maxSpeed.toFixed(3)} яч/шаг` : "—"],
           ["Макс. |∇·u|", maxDiv !== undefined ? maxDiv.toExponential(1) : "—"],
           ["Ячеек тела", solidCells !== undefined ? solidCells.toLocaleString("ru-RU") : "—"],
-          [
-            "Кадр / Код.",
-            telemetry
-              ? `${(telemetry.frame_bytes / 1024).toFixed(0)} КБ / ${telemetry.encode_ms.toFixed(1)} мс`
-              : "—",
-          ],
         ]
       : [
           ["Бэкенд", runtime ? `${runtime.arch.toUpperCase()} · Taichi` : "—"],
@@ -191,7 +245,7 @@ export function ControlPanel({
         borderColor: "var(--border)",
       }}
     >
-      {/* 1. Physics Method Selector (Stage 3) */}
+      {/* 1. Physics Method Selector */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -230,7 +284,163 @@ export function ControlPanel({
         )}
       </section>
 
-      {/* 2. Panel Method Cp(x/c) Live Plot */}
+      {/* 2. Engineering SI Inputs & Stability Guardrails (Engineering Mode Only) */}
+      {isEng && (
+        <section
+          className="border-b px-3.5 py-2.5"
+          style={{ borderColor: "var(--border-subtle)" }}
+        >
+          <SectionHeading
+            title="Физические условия (СИ)"
+            note={engMap ? `Re = ${engMap.re_target.toLocaleString("ru-RU")}` : undefined}
+          />
+
+          {/* Quick Fluid / Validation Presets */}
+          <div className="mb-2 grid grid-cols-3 gap-1">
+            {FLUID_PRESETS.map((fp) => {
+              const active = engCfg?.fluid_preset === fp.id;
+              return (
+                <button
+                  key={fp.id}
+                  type="button"
+                  onClick={() =>
+                    onUpdateEngineering(
+                      { fluid_preset: fp.id },
+                      Boolean(fp.applyBenchmark),
+                    )
+                  }
+                  className="rounded-[3px] border px-1.5 py-1 text-[10.5px] transition-colors"
+                  style={{
+                    backgroundColor: active
+                      ? "var(--bg-control-active)"
+                      : "var(--bg-control)",
+                    borderColor: active ? "var(--accent)" : "var(--border)",
+                    color: "var(--text-primary)",
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {fp.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <form onSubmit={handleApplySi} className="flex flex-col gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col gap-0.5 text-[11px]">
+                <span style={{ color: "var(--text-muted)" }}>U∞ [м/с]</span>
+                <input
+                  type="text"
+                  value={siU}
+                  onChange={(e) => setSiU(e.target.value)}
+                  className="font-mono-tabular rounded-[3px] border px-2 py-1 text-[11.5px]"
+                  style={{
+                    backgroundColor: "var(--bg-control)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </label>
+
+              <label className="flex flex-col gap-0.5 text-[11px]">
+                <span style={{ color: "var(--text-muted)" }}>L [м]</span>
+                <input
+                  type="text"
+                  value={siLen}
+                  onChange={(e) => setSiLen(e.target.value)}
+                  className="font-mono-tabular rounded-[3px] border px-2 py-1 text-[11.5px]"
+                  style={{
+                    backgroundColor: "var(--bg-control)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </label>
+
+              <label className="flex flex-col gap-0.5 text-[11px]">
+                <span style={{ color: "var(--text-muted)" }}>ρ [кг/м³]</span>
+                <input
+                  type="text"
+                  value={siRho}
+                  onChange={(e) => setSiRho(e.target.value)}
+                  className="font-mono-tabular rounded-[3px] border px-2 py-1 text-[11.5px]"
+                  style={{
+                    backgroundColor: "var(--bg-control)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </label>
+
+              <label className="flex flex-col gap-0.5 text-[11px]">
+                <span style={{ color: "var(--text-muted)" }}>ν [м²/с]</span>
+                <input
+                  type="text"
+                  value={siNu}
+                  onChange={(e) => setSiNu(e.target.value)}
+                  className="font-mono-tabular rounded-[3px] border px-2 py-1 text-[11.5px]"
+                  style={{
+                    backgroundColor: "var(--bg-control)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              className="mt-0.5 h-7 w-full rounded-[3px] border text-[11.5px] font-medium transition-colors"
+              style={{
+                backgroundColor: "var(--accent)",
+                borderColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              Применить параметры СИ
+            </button>
+          </form>
+
+          {/* Stability & Similarity Diagnostic Box */}
+          {engMap && (
+            <div
+              className="mt-2 rounded-[3px] border px-2 py-1.5 text-[10.5px]"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor:
+                  engMap.stability_status === "warning"
+                    ? "var(--status-warn)"
+                    : "var(--status-ok)",
+              }}
+            >
+              <div className="font-mono-tabular mb-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
+                <span>
+                  Δx=<strong>{(engMap.dx_m * 1000).toFixed(2)} мм</strong>
+                </span>
+                <span>
+                  Δt=<strong>{(engMap.dt_s * 1000).toFixed(3)} мс</strong>
+                </span>
+                <span>
+                  q=<strong>{engMap.q_dyn_si.toFixed(1)} Па</strong>
+                </span>
+              </div>
+              <p
+                className="leading-snug"
+                style={{
+                  color:
+                    engMap.stability_status === "warning"
+                      ? "var(--status-warn)"
+                      : "var(--text-secondary)",
+                }}
+              >
+                {engMap.stability_message}
+              </p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 3. Panel Method Cp(x/c) Live Plot */}
       {isPanel && metrics?.cp_upper && metrics?.cp_lower && (
         <section
           className="border-b px-3.5 py-2.5"
@@ -247,7 +457,7 @@ export function ControlPanel({
         </section>
       )}
 
-      {/* 3. Scalar Field */}
+      {/* 4. Scalar Field */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -278,7 +488,7 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 4. Geometry & Airfoil Presets */}
+      {/* 5. Geometry & Airfoil Presets */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -407,7 +617,7 @@ export function ControlPanel({
             <input
               type="range"
               className="sci-slider"
-              min={activePreset === "naca" ? 0.16 : 0.1}
+              min={activePreset === "naca" ? 0.16 : 0.08}
               max={activePreset === "naca" ? 0.42 : 0.36}
               step={0.01}
               value={sizeRatio}
@@ -419,13 +629,13 @@ export function ControlPanel({
         )}
       </section>
 
-      {/* 5. Method-Specific Physics Parameters */}
+      {/* 6. Method-Specific Solver Parameters (hidden u_inlet/viscosity in SI Engineering mode) */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <SectionHeading
-          title="Параметры метода"
+          title="Параметры солвера"
           note={
             !isPanel && reynolds !== undefined
               ? `Re ≈ ${reynolds.toFixed(0)}`
@@ -436,51 +646,55 @@ export function ControlPanel({
         <div className="flex flex-col gap-2">
           {isLbm && (
             <>
-              <label className="flex flex-col gap-0.5 text-[12px]">
-                <div className="flex items-baseline justify-between">
-                  <span style={{ color: "var(--text-secondary)" }}>Скорость входа u₀</span>
-                  <span
-                    className="font-mono-tabular font-medium"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    {uInlet.toFixed(3)} lu/ts
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  className="sci-slider"
-                  min={0.02}
-                  max={0.13}
-                  step={0.005}
-                  value={uInlet}
-                  onChange={(e) =>
-                    onParamChange({ u_inlet: parseFloat(e.target.value) })
-                  }
-                />
-              </label>
+              {!isEng && (
+                <>
+                  <label className="flex flex-col gap-0.5 text-[12px]">
+                    <div className="flex items-baseline justify-between">
+                      <span style={{ color: "var(--text-secondary)" }}>Скорость входа u₀</span>
+                      <span
+                        className="font-mono-tabular font-medium"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {uInlet.toFixed(3)} lu/ts
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="sci-slider"
+                      min={0.02}
+                      max={0.13}
+                      step={0.005}
+                      value={uInlet}
+                      onChange={(e) =>
+                        onParamChange({ u_inlet: parseFloat(e.target.value) })
+                      }
+                    />
+                  </label>
 
-              <label className="flex flex-col gap-0.5 text-[12px]">
-                <div className="flex items-baseline justify-between">
-                  <span style={{ color: "var(--text-secondary)" }}>Вязкость ν</span>
-                  <span
-                    className="font-mono-tabular font-medium"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    {viscosity.toFixed(4)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  className="sci-slider"
-                  min={isLes ? 0.0005 : 0.005}
-                  max={isLes ? 0.03 : 0.06}
-                  step={isLes ? 0.0005 : 0.001}
-                  value={viscosity}
-                  onChange={(e) =>
-                    onParamChange({ viscosity: parseFloat(e.target.value) })
-                  }
-                />
-              </label>
+                  <label className="flex flex-col gap-0.5 text-[12px]">
+                    <div className="flex items-baseline justify-between">
+                      <span style={{ color: "var(--text-secondary)" }}>Вязкость ν</span>
+                      <span
+                        className="font-mono-tabular font-medium"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {viscosity.toFixed(4)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="sci-slider"
+                      min={isLes ? 0.0005 : 0.005}
+                      max={isLes ? 0.03 : 0.06}
+                      step={isLes ? 0.0005 : 0.001}
+                      value={viscosity}
+                      onChange={(e) =>
+                        onParamChange({ viscosity: parseFloat(e.target.value) })
+                      }
+                    />
+                  </label>
+                </>
+              )}
 
               {isLes && (
                 <label className="flex flex-col gap-0.5 text-[12px]">
@@ -536,51 +750,55 @@ export function ControlPanel({
 
           {isStable && (
             <>
-              <label className="flex flex-col gap-0.5 text-[12px]">
-                <div className="flex items-baseline justify-between">
-                  <span style={{ color: "var(--text-secondary)" }}>Скорость входа u₀</span>
-                  <span
-                    className="font-mono-tabular font-medium"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    {uInlet.toFixed(2)} яч/шаг
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  className="sci-slider"
-                  min={0.3}
-                  max={3.5}
-                  step={0.1}
-                  value={uInlet}
-                  onChange={(e) =>
-                    onParamChange({ u_inlet: parseFloat(e.target.value) })
-                  }
-                />
-              </label>
+              {!isEng && (
+                <>
+                  <label className="flex flex-col gap-0.5 text-[12px]">
+                    <div className="flex items-baseline justify-between">
+                      <span style={{ color: "var(--text-secondary)" }}>Скорость входа u₀</span>
+                      <span
+                        className="font-mono-tabular font-medium"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {uInlet.toFixed(2)} яч/шаг
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="sci-slider"
+                      min={0.3}
+                      max={3.5}
+                      step={0.1}
+                      value={uInlet}
+                      onChange={(e) =>
+                        onParamChange({ u_inlet: parseFloat(e.target.value) })
+                      }
+                    />
+                  </label>
 
-              <label className="flex flex-col gap-0.5 text-[12px]">
-                <div className="flex items-baseline justify-between">
-                  <span style={{ color: "var(--text-secondary)" }}>Вязкость ν</span>
-                  <span
-                    className="font-mono-tabular font-medium"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    {viscosity.toFixed(3)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  className="sci-slider"
-                  min={0.0}
-                  max={0.25}
-                  step={0.005}
-                  value={viscosity}
-                  onChange={(e) =>
-                    onParamChange({ viscosity: parseFloat(e.target.value) })
-                  }
-                />
-              </label>
+                  <label className="flex flex-col gap-0.5 text-[12px]">
+                    <div className="flex items-baseline justify-between">
+                      <span style={{ color: "var(--text-secondary)" }}>Вязкость ν</span>
+                      <span
+                        className="font-mono-tabular font-medium"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {viscosity.toFixed(3)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="sci-slider"
+                      min={0.0}
+                      max={0.25}
+                      step={0.005}
+                      value={viscosity}
+                      onChange={(e) =>
+                        onParamChange({ viscosity: parseFloat(e.target.value) })
+                      }
+                    />
+                  </label>
+                </>
+              )}
 
               <label className="flex flex-col gap-0.5 text-[12px]">
                 <div className="flex items-baseline justify-between">
@@ -711,7 +929,7 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 6. Client Colormap */}
+      {/* 7. Client Colormap */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -749,7 +967,7 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 7. Mesh & Display */}
+      {/* 8. Mesh & Display */}
       <section
         className="border-b px-3.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
@@ -808,7 +1026,7 @@ export function ControlPanel({
         </div>
       </section>
 
-      {/* 8. Method Diagnostics Table */}
+      {/* 9. Diagnostics Table */}
       <section className="px-3.5 py-2.5">
         <SectionHeading title="Диагностика" />
         <table className="font-mono-tabular w-full border-collapse text-[11px]">

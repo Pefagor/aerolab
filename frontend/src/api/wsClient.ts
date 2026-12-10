@@ -1,6 +1,8 @@
 import type {
+  AppMode,
   BinaryFrame,
   ConnectionStatus,
+  EngineeringConfig,
   HelloMessage,
   PresetId,
   ProbeData,
@@ -18,7 +20,8 @@ export const FRAME_TYPE_OBSTACLE_U8 = 3;
 export interface SimClientCallbacks {
   onStatus: (status: ConnectionStatus) => void;
   onHello: (hello: HelloMessage) => void;
-  onStateAck: (state: SessionState) => void;
+  onStateAck: (state: SessionState, historyCleared?: boolean) => void;
+  onHistoryCleared: () => void;
   onFieldFrame: (frame: BinaryFrame) => void;
   onObstacleFrame: (frame: BinaryFrame) => void;
   onTelemetry: (telemetry: TelemetryMessage) => void;
@@ -144,7 +147,13 @@ export class SimWebSocketClient {
               this.callbacks.onHello(msg as HelloMessage);
               break;
             case "state_ack":
-              this.callbacks.onStateAck(msg.state as SessionState);
+              this.callbacks.onStateAck(
+                msg.state as SessionState,
+                Boolean(msg.history_cleared),
+              );
+              break;
+            case "history_cleared":
+              this.callbacks.onHistoryCleared();
               break;
             case "telemetry":
               this.callbacks.onTelemetry(msg as TelemetryMessage);
@@ -206,6 +215,25 @@ export class SimWebSocketClient {
 
   private sendPing(): void {
     this.sendJson({ type: "ping", client_ts: performance.now() });
+  }
+
+  setMode(mode: AppMode): void {
+    this.sendJson({ type: "set_mode", mode });
+  }
+
+  setEngineering(
+    config: Partial<EngineeringConfig>,
+    applyBenchmark = false,
+  ): void {
+    this.sendJson({
+      type: "set_engineering",
+      config,
+      apply_benchmark: applyBenchmark,
+    });
+  }
+
+  clearHistory(): void {
+    this.sendJson({ type: "clear_history" });
   }
 
   setSolver(solver: string): void {
