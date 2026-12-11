@@ -16,8 +16,10 @@ export type Preset3DId =
   | "sphere"
   | "wing"
   | "ahmed"
+  | "rocket"
   | "box"
   | "cylinder"
+  | "custom_mesh"
   | "empty";
 
 export type SliceAxis = "xy" | "xz" | "yz";
@@ -129,6 +131,7 @@ export interface SolverParams {
   aoa_deg?: number;
   pitch_deg?: number;
   yaw_deg?: number;
+  roll_deg?: number;
   size_ratio?: number;
   span_ratio?: number;
   slice_axis?: SliceAxis;
@@ -146,6 +149,8 @@ export interface SessionState {
   substeps: number;
   params: SolverParams;
   engineering?: EngineeringPayload;
+  custom_mesh_name?: string | null;
+  mesh_version?: number;
 }
 
 export interface HelloMessage {
@@ -178,6 +183,8 @@ export interface TelemetryMessage {
   frame_bytes: number;
   engineering?: EngineeringPayload;
   history_point?: HistoryPoint | null;
+  mesh_version?: number;
+  custom_mesh_name?: string | null;
   metrics: {
     reynolds?: number;
     tau?: number;
@@ -252,6 +259,15 @@ export interface BinaryFrame {
   seq: number;
   byteLength: number;
   payload: Uint8Array;
+}
+
+export interface ParticlesFrame {
+  count: number;
+  step: number;
+  computeMs: number;
+  seq: number;
+  byteLength: number;
+  data: Float32Array; // interleaved [x, y, z, speed] length = count * 4
 }
 
 export type ColormapId = "turbo" | "viridis" | "rdbu" | "inferno" | "smoke";

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Upload } from "lucide-react";
 import type {
   AppMode,
   ColormapId,
@@ -42,6 +43,7 @@ const GEOMETRY_PRESETS_3D: Array<{ id: Preset3DId; label: string }> = [
   { id: "sphere", label: "Сфера" },
   { id: "wing", label: "Крыло" },
   { id: "ahmed", label: "Ahmed" },
+  { id: "rocket", label: "Ракета" },
   { id: "box", label: "Куб" },
   { id: "cylinder", label: "Цилиндр" },
   { id: "empty", label: "Пусто" },
@@ -84,11 +86,19 @@ interface ControlPanelProps {
   colormapId: ColormapId;
   smoothRendering: boolean;
   showObstacle: boolean;
+  showSlice3D?: boolean;
+  sliceOpacity3D?: number;
+  showParticles3D?: boolean;
+  showStreamlines3D?: boolean;
+  customMeshName?: string | null;
+  meshUploading?: boolean;
+  meshUploadError?: string | null;
   onSelectSolver: (solverName: string) => void;
   onSelectField: (fieldName: string) => void;
   onSelectColormap: (id: ColormapId) => void;
   onSelectPreset: (payload: PresetUpdatePayload) => void;
   onSelectPreset3D: (payload: Preset3DUpdatePayload) => void;
+  onUploadMesh3D?: (file: File) => void;
   onUpdateEngineering: (
     cfg: Partial<EngineeringConfig>,
     applyBenchmark?: boolean,
@@ -97,6 +107,10 @@ interface ControlPanelProps {
   onParamChange: (patch: Record<string, number | boolean | string>) => void;
   onToggleSmooth: (val: boolean) => void;
   onToggleObstacle: (val: boolean) => void;
+  onToggleSlice3D?: (val: boolean) => void;
+  onChangeSliceOpacity3D?: (val: number) => void;
+  onToggleParticles3D?: (val: boolean) => void;
+  onToggleStreamlines3D?: (val: boolean) => void;
 }
 
 function SectionHeading({ title, note }: { title: string; note?: string }) {
@@ -131,17 +145,30 @@ export function ControlPanel({
   colormapId,
   smoothRendering,
   showObstacle,
+  showSlice3D = true,
+  sliceOpacity3D = 0.78,
+  showParticles3D = true,
+  showStreamlines3D = false,
+  customMeshName = null,
+  meshUploading = false,
+  meshUploadError = null,
   onSelectSolver,
   onSelectField,
   onSelectColormap,
   onSelectPreset,
   onSelectPreset3D,
+  onUploadMesh3D,
   onUpdateEngineering,
   onResize,
   onParamChange,
   onToggleSmooth,
   onToggleObstacle,
+  onToggleSlice3D,
+  onChangeSliceOpacity3D,
+  onToggleParticles3D,
+  onToggleStreamlines3D,
 }: ControlPanelProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { params } = sessionState;
   const solverName = solver?.name ?? "lbm_2d";
   const is3D = (solver?.dimension ?? 2) === 3;
@@ -164,6 +191,7 @@ export function ControlPanel({
   const aoaDeg = Number(params.aoa_deg ?? 0);
   const pitchDeg = Number(params.pitch_deg ?? 8);
   const yawDeg = Number(params.yaw_deg ?? 0);
+  const rollDeg = Number(params.roll_deg ?? 0);
   const sizeRatio = Number(params.size_ratio ?? (is3D ? 0.32 : 0.22));
   const spanRatio = Number(params.span_ratio ?? 0.62);
   const sliceAxis = (params.slice_axis ?? "xy") as SliceAxis;
@@ -259,6 +287,7 @@ export function ControlPanel({
       naca_code: patch.naca_code ?? nacaCode,
       pitch_deg: patch.pitch_deg ?? pitchDeg,
       yaw_deg: patch.yaw_deg ?? yawDeg,
+      roll_deg: patch.roll_deg ?? rollDeg,
       size_ratio: patch.size_ratio ?? sizeRatio,
       span_ratio: patch.span_ratio ?? spanRatio,
       reset_flow: patch.reset_flow ?? true,
@@ -504,6 +533,79 @@ export function ControlPanel({
               }
             />
           </label>
+
+          {/* 3D Scene Layers & Slice Opacity */}
+          <div
+            className="mt-2.5 grid grid-cols-2 gap-x-2 gap-y-1 border-t pt-2 text-[11px]"
+            style={{
+              borderColor: "var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={showSlice3D}
+                onChange={(e) => onToggleSlice3D?.(e.target.checked)}
+                style={{ accentColor: "var(--accent)" }}
+              />
+              <span>Срез поля</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={showObstacle}
+                onChange={(e) => onToggleObstacle(e.target.checked)}
+                style={{ accentColor: "var(--accent)" }}
+              />
+              <span>3D-тело</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={showParticles3D}
+                onChange={(e) => onToggleParticles3D?.(e.target.checked)}
+                style={{ accentColor: "var(--accent)" }}
+              />
+              <span>Частицы GPU</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={showStreamlines3D}
+                onChange={(e) => onToggleStreamlines3D?.(e.target.checked)}
+                style={{ accentColor: "var(--accent)" }}
+              />
+              <span>Линии тока</span>
+            </label>
+          </div>
+
+          {showSlice3D && (
+            <label className="mt-1.5 flex flex-col gap-0.5 text-[11.5px]">
+              <div className="flex items-baseline justify-between">
+                <span style={{ color: "var(--text-secondary)" }}>
+                  Прозрачность среза
+                </span>
+                <span
+                  className="font-mono-tabular font-medium"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {(sliceOpacity3D * 100).toFixed(0)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                className="sci-slider"
+                min={0.25}
+                max={1.0}
+                step={0.05}
+                value={sliceOpacity3D}
+                onChange={(e) =>
+                  onChangeSliceOpacity3D?.(parseFloat(e.target.value))
+                }
+              />
+            </label>
+          )}
         </section>
       )}
 
@@ -728,13 +830,19 @@ export function ControlPanel({
                     key={p.id}
                     type="button"
                     onClick={() => {
-                      const defSize = p.id === "wing" ? 0.30 : p.id === "ahmed" ? 0.34 : 0.32;
+                      const defSize =
+                        p.id === "wing"
+                          ? 0.30
+                          : p.id === "ahmed" || p.id === "rocket"
+                            ? 0.34
+                            : 0.32;
                       const defPitch = p.id === "wing" ? 8.0 : 0.0;
                       applyPreset3DPatch({
                         preset_3d: p.id,
                         size_ratio: defSize,
                         pitch_deg: defPitch,
                         yaw_deg: 0.0,
+                        roll_deg: 0.0,
                       });
                     }}
                     className="rounded-[3px] border px-2 py-1.5 text-[11px] transition-colors"
@@ -751,6 +859,57 @@ export function ControlPanel({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Custom STL / OBJ Mesh Upload */}
+            <div className="mt-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".stl,.obj,.ply,.off"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file && onUploadMesh3D) {
+                    onUploadMesh3D(file);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                disabled={meshUploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded-[3px] border px-2 text-[11px] font-medium transition-colors disabled:opacity-50"
+                style={{
+                  backgroundColor:
+                    activePreset3D === "custom_mesh"
+                      ? "var(--bg-control-active)"
+                      : "var(--bg-control)",
+                  borderColor:
+                    activePreset3D === "custom_mesh"
+                      ? "var(--accent)"
+                      : "var(--border)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span className="truncate">
+                  {meshUploading
+                    ? "Вокселизация модели..."
+                    : activePreset3D === "custom_mesh" && customMeshName
+                      ? `Модель: ${customMeshName}`
+                      : "Импорт .STL / .OBJ"}
+                </span>
+              </button>
+              {meshUploadError && (
+                <p
+                  className="mt-1 text-[10.5px] leading-snug"
+                  style={{ color: "var(--status-err)" }}
+                >
+                  {meshUploadError}
+                </p>
+              )}
             </div>
 
             {activePreset3D === "wing" && (
@@ -850,6 +1009,30 @@ export function ControlPanel({
                     value={yawDeg}
                     onChange={(e) =>
                       applyPreset3DPatch({ yaw_deg: parseFloat(e.target.value) })
+                    }
+                  />
+                </label>
+                <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
+                  <div className="flex items-baseline justify-between">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      Крен (Roll γ)
+                    </span>
+                    <span
+                      className="font-mono-tabular font-medium"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      {rollDeg > 0 ? `+${rollDeg.toFixed(1)}°` : `${rollDeg.toFixed(1)}°`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="sci-slider"
+                    min={-45}
+                    max={45}
+                    step={1}
+                    value={rollDeg}
+                    onChange={(e) =>
+                      applyPreset3DPatch({ roll_deg: parseFloat(e.target.value) })
                     }
                   />
                 </label>

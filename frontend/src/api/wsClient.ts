@@ -4,6 +4,7 @@ import type {
   ConnectionStatus,
   EngineeringConfig,
   HelloMessage,
+  ParticlesFrame,
   Preset3DId,
   PresetId,
   ProbeData,
@@ -17,6 +18,7 @@ const HEADER_SIZE = 40;
 export const FRAME_TYPE_FIELD_U8 = 1;
 export const FRAME_TYPE_FIELD_F32 = 2;
 export const FRAME_TYPE_OBSTACLE_U8 = 3;
+export const FRAME_TYPE_PARTICLES_F32 = 4;
 
 export interface SimClientCallbacks {
   onStatus: (status: ConnectionStatus) => void;
@@ -25,6 +27,7 @@ export interface SimClientCallbacks {
   onHistoryCleared: () => void;
   onFieldFrame: (frame: BinaryFrame) => void;
   onObstacleFrame: (frame: BinaryFrame) => void;
+  onParticlesFrame?: (frame: ParticlesFrame) => void;
   onTelemetry: (telemetry: TelemetryMessage) => void;
   onProbeResult: (probe: ProbeData) => void;
   onRtt: (rttMs: number) => void;
@@ -43,9 +46,26 @@ export interface Preset3DUpdatePayload {
   naca_code?: string;
   pitch_deg?: number;
   yaw_deg?: number;
+  roll_deg?: number;
   size_ratio?: number;
   span_ratio?: number;
   reset_flow?: boolean;
+}
+
+export function parseParticlesFrame(buffer: ArrayBuffer): ParticlesFrame | null {
+  if (buffer.byteLength < HEADER_SIZE) return null;
+  const view = new DataView(buffer);
+  if (view.getUint32(0, true) !== FRAME_MAGIC) return null;
+  if (view.getUint16(6, true) !== FRAME_TYPE_PARTICLES_F32) return null;
+  const count = view.getUint32(8, true);
+  const cols = view.getUint32(12, true);
+  const step = view.getUint32(16, true);
+  const computeMs = view.getFloat32(32, true);
+  const seq = view.getUint32(36, true);
+  const floatsNeeded = count * cols;
+  if (cols !== 4 || buffer.byteLength < HEADER_SIZE + floatsNeeded * 4) return null;
+  const data = new Float32Array(buffer, HEADER_SIZE, floatsNeeded);
+  return { count, step, computeMs, seq, byteLength: buffer.byteLength, data };
 }
 
 export function parseBinaryFrame(buffer: ArrayBuffer): BinaryFrame | null {
@@ -140,6 +160,14 @@ export class SimWebSocketClient {
 
     ws.onmessage = (event: MessageEvent) => {
       if (event.data instanceof ArrayBuffer) {
+        if (event.data.byteLength >= HEADER_SIZE) {
+          const fType = new DataView(event.data).getUint16(6, true);
+          if (fType === FRAME_TYPE_PARTICLES_F32) {
+            const pFrame = parseParticlesFrame(event.data);
+            if (pFrame) this.callbacks.onParticlesFrame?.(pFrame);
+            return;
+          }
+        }
         const frame = parseBinaryFrame(event.data);
         if (!frame) return;
         if (frame.frameType === FRAME_TYPE_FIELD_U8) {

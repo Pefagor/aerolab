@@ -40,6 +40,7 @@ interface CanvasViewportProps {
   ) => void;
   onProbeRequest: (x: number, y: number) => void;
   onProbeLeave: () => void;
+  onSwitchTo3DScene?: () => void;
 }
 
 function formatTick(value: number): string {
@@ -90,6 +91,7 @@ export function CanvasViewport({
   onBrushStroke,
   onProbeRequest,
   onProbeLeave,
+  onSwitchTo3DScene,
 }: CanvasViewportProps) {
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
@@ -398,12 +400,28 @@ export function CanvasViewport({
               — {bounds.w} × {bounds.h}
             </span>
           </div>
-          <span
-            className="font-mono-tabular text-[11px]"
-            style={{ color: "var(--text-muted)" }}
-          >
-            {hintText}
-          </span>
+          <div className="flex items-center gap-2">
+            <span
+              className="font-mono-tabular text-[11px]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              {hintText}
+            </span>
+            {is3D && onSwitchTo3DScene && (
+              <button
+                type="button"
+                onClick={onSwitchTo3DScene}
+                className="rounded-[3px] border px-2 py-0.5 text-[10.5px] font-medium transition-colors"
+                style={{
+                  backgroundColor: "var(--accent)",
+                  borderColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }}
+              >
+                3D-сцена (Three.js)
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Crisp 1px-bordered Simulation Plot Frame (dynamic 2:1 or 1:1 for YZ slice) */}

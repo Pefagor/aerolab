@@ -26,10 +26,11 @@ MARGIN_YZ = 2
 class Preset3DConfig:
     """Parameters defining a built-in 3D wind-tunnel obstacle preset."""
 
-    preset: str = "sphere"  # sphere | wing | ahmed | box | cylinder | empty
+    preset: str = "sphere"  # sphere | wing | ahmed | rocket | box | cylinder | empty
     naca_code: str = "2412"
     pitch_deg: float = 8.0  # angle of attack (rotation around Z)
     yaw_deg: float = 0.0  # sideslip angle (rotation around Y)
+    roll_deg: float = 0.0  # bank angle (rotation around X)
     size_ratio: float = 0.30  # characteristic size relative to min(ny, nz)
     span_ratio: float = 0.62  # finite wing / cylinder span relative to nz
     center_x_ratio: float = 0.28
@@ -54,11 +55,13 @@ def _apply_inverse_pitch_yaw(
     dz: np.ndarray,
     pitch_deg: float,
     yaw_deg: float,
+    roll_deg: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Transform grid offsets (dx, dy, dz) into body-local coordinates.
 
     Positive ``pitch_deg`` raises the leading edge (+Y at -X) in a +X flow (standard AoA).
     Positive ``yaw_deg`` turns the nose toward +Z.
+    Positive ``roll_deg`` banks the right (+Z) wingtip downward (-Y).
     """
     # Inverse yaw around Y
     if abs(yaw_deg) > 1e-6:
@@ -69,16 +72,24 @@ def _apply_inverse_pitch_yaw(
     else:
         x1, z1 = dx, dz
 
-    # Inverse pitch around Z (same sign convention as shapes_2d: nose up for +pitch)
+    # Inverse pitch around Z (nose up for +pitch)
     if abs(pitch_deg) > 1e-6:
         rp = math.radians(pitch_deg)
         cp, sp = math.cos(rp), math.sin(rp)
-        lx = cp * x1 - sp * dy
-        ly = sp * x1 + cp * dy
+        x2 = cp * x1 - sp * dy
+        y2 = sp * x1 + cp * dy
     else:
-        lx, ly = x1, dy
+        x2, y2 = x1, dy
 
-    return lx, ly, z1
+    # Inverse roll around X
+    if abs(roll_deg) > 1e-6:
+        rr = math.radians(-roll_deg)
+        cr, sr = math.cos(rr), math.sin(rr)
+        ly = cr * y2 - sr * z1
+        lz = sr * y2 + cr * z1
+        return x2, ly, lz
+
+    return x2, y2, z1
 
 
 def _naca4_half_thickness_and_camber(
@@ -157,7 +168,12 @@ def build_preset_mask_3d(
         planform_area = chord * (2.0 * half_span)
 
         lx, ly, lz = _apply_inverse_pitch_yaw(
-            xs, ys, zs, pitch_deg=config.pitch_deg, yaw_deg=config.yaw_deg
+            xs,
+            ys,
+            zs,
+            pitch_deg=config.pitch_deg,
+            yaw_deg=config.yaw_deg,
+            roll_deg=config.roll_deg,
         )
         # Pivot at quarter-chord (0.25 * c)
         s = (lx / chord) + 0.25
@@ -184,7 +200,12 @@ def build_preset_mask_3d(
         char_length = length
 
         lx, ly, lz = _apply_inverse_pitch_yaw(
-            xs, ys, zs, pitch_deg=config.pitch_deg, yaw_deg=config.yaw_deg
+            xs,
+            ys,
+            zs,
+            pitch_deg=config.pitch_deg,
+            yaw_deg=config.yaw_deg,
+            roll_deg=config.roll_deg,
         )
         # Local coordinates: x_n in [0, 1] from front nose to tail
         xn = (lx / length) + 0.40
@@ -212,13 +233,57 @@ def build_preset_mask_3d(
         in_body = in_x & in_z & in_bottom & (yn >= floor_y) & (yn <= roof_y)
         mask[in_body] = 1
 
+    elif config.preset == "rocket":
+        # Axisymmetric slender rocket: ogive nose cone, cylindrical fuselage, 4 swept tail fins
+        length = max(22.0, min(nx * 0.46, size_r * nx * 1.35))
+        body_r = max(2.2, length * 0.115)
+        char_length = length
+
+        lx, ly, lz = _apply_inverse_pitch_yaw(
+            xs,
+            ys,
+            zs,
+            pitch_deg=config.pitch_deg,
+            yaw_deg=config.yaw_deg,
+            roll_deg=config.roll_deg,
+        )
+        # xn in [0, 1] from nose tip (0) to tail nozzle (1)
+        xn = (lx / length) + 0.42
+        r_radial = np.sqrt(ly * ly + lz * lz)
+
+        # Smooth parabolic-ogive nose over [0, 0.30], cylinder [0.30, 0.92], boat-tail [0.92, 1.0]
+        r_profile = np.where(
+            xn < 0.30,
+            body_r * np.sqrt(np.clip(1.0 - ((0.30 - xn) / 0.30) ** 2, 0.0, 1.0)),
+            np.where(
+                xn <= 0.92,
+                body_r,
+                body_r * (1.0 - 0.25 * ((xn - 0.92) / 0.08)),
+            ),
+        )
+        in_fuselage = (xn >= 0.0) & (xn <= 1.0) & (r_radial <= r_profile)
+
+        # 4 cruciform swept delta fins over xn in [0.68, 0.98]
+        fin_t = np.clip((xn - 0.68) / 0.30, 0.0, 1.0)
+        fin_span = body_r * (1.0 + 1.35 * np.minimum(1.0, fin_t * 1.45))
+        fin_half_thick = max(0.85, body_r * 0.22)
+        in_fin_x = (xn >= 0.68) & (xn <= 0.98)
+        fin_v = in_fin_x & (np.abs(lz) <= fin_half_thick) & (np.abs(ly) <= fin_span)
+        fin_h = in_fin_x & (np.abs(ly) <= fin_half_thick) & (np.abs(lz) <= fin_span)
+        mask[in_fuselage | fin_v | fin_h] = 1
+
     elif config.preset == "cylinder":
         # Vertical circular cylinder spanning along Z (or finite span)
         radius = max(3.5, 0.45 * size_r * base_dim)
         half_span = max(6.0, 0.5 * span_r * nz)
         char_length = 2.0 * radius
         lx, ly, lz = _apply_inverse_pitch_yaw(
-            xs, ys, zs, pitch_deg=config.pitch_deg, yaw_deg=config.yaw_deg
+            xs,
+            ys,
+            zs,
+            pitch_deg=config.pitch_deg,
+            yaw_deg=config.yaw_deg,
+            roll_deg=config.roll_deg,
         )
         solid = ((lx * lx + ly * ly) <= (radius * radius)) & (np.abs(lz) <= half_span)
         mask[solid] = 1
@@ -228,7 +293,12 @@ def build_preset_mask_3d(
         half_side = max(3.5, 0.45 * size_r * base_dim)
         char_length = 2.0 * half_side
         lx, ly, lz = _apply_inverse_pitch_yaw(
-            xs, ys, zs, pitch_deg=config.pitch_deg, yaw_deg=config.yaw_deg
+            xs,
+            ys,
+            zs,
+            pitch_deg=config.pitch_deg,
+            yaw_deg=config.yaw_deg,
+            roll_deg=config.roll_deg,
         )
         solid = (
             (np.abs(lx) <= half_side)

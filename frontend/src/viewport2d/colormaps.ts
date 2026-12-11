@@ -138,7 +138,7 @@ export function renderScalarFieldToRgba(
   width: number,
   height: number,
   lut: Uint8ClampedArray,
-  rgbaOut: Uint8ClampedArray,
+  rgbaOut: Uint8ClampedArray | Uint8Array,
   showObstacle: boolean,
 ): void {
   const total = width * height;

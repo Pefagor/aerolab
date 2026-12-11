@@ -67,6 +67,7 @@ export function WorkbenchToolbar({
   const isConnected = status === "connected";
   const supportsBrush = solver?.supports_brush ?? true;
   const isSteady = solver?.is_steady ?? false;
+  const is3D = (solver?.dimension ?? 2) === 3;
 
   const toolItems: Array<{
     id: ToolMode;
@@ -310,7 +311,7 @@ export function WorkbenchToolbar({
           </button>
         )}
 
-        {/* Export buttons (CSV / JSON / PNG) */}
+        {/* Export buttons (CSV / JSON / VTI / PNG) */}
         <div className="h-4 w-px" style={{ backgroundColor: "var(--border)" }} />
         <div className="flex items-center gap-1">
           {mode === "engineering" && (
@@ -345,10 +346,26 @@ export function WorkbenchToolbar({
               </a>
             </>
           )}
+          {is3D && (
+            <a
+              href="/api/export/vti"
+              download="aerolab_3d.vti"
+              title="Экспортировать 3D-объём в формат VTK (.vti) для ParaView"
+              className="font-mono-tabular flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[11px] transition-colors"
+              style={{
+                backgroundColor: "var(--bg-control)",
+                borderColor: "var(--border)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <Download className="h-3 w-3" />
+              VTI
+            </a>
+          )}
           <button
             type="button"
             onClick={onExportPng}
-            title="Сохранить снимок текущего поля в PNG"
+            title="Сохранить снимок текущего вида в PNG"
             className="font-mono-tabular flex h-7 items-center gap-1 rounded-[3px] border px-2 text-[11px] transition-colors"
             style={{
               backgroundColor: "var(--bg-control)",

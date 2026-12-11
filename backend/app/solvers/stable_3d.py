@@ -731,6 +731,7 @@ class StableFluids3DSolver(BaseSolver):
             "naca_code": self._preset_cfg.naca_code,
             "pitch_deg": round(self._preset_cfg.pitch_deg, 1),
             "yaw_deg": round(self._preset_cfg.yaw_deg, 1),
+            "roll_deg": round(self._preset_cfg.roll_deg, 1),
             "size_ratio": round(self._preset_cfg.size_ratio, 3),
             "span_ratio": round(self._preset_cfg.span_ratio, 3),
             "depth": self.depth,

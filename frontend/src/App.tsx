@@ -7,6 +7,7 @@ import type {
   EngineeringConfig,
   EngineeringPayload,
   HistoryPoint,
+  ParticlesFrame,
   ProbeData,
   RuntimeInfo,
   SessionState,
@@ -25,6 +26,7 @@ import { EngineeringDock } from "./components/EngineeringDock";
 import { StatusBar } from "./components/StatusBar";
 import { type ThemeMode, WorkbenchToolbar } from "./components/WorkbenchToolbar";
 import { CanvasViewport } from "./viewport2d/CanvasViewport";
+import { Viewport3D } from "./viewport3d/Viewport3D";
 
 const INITIAL_SESSION_STATE: SessionState = {
   mode: "sandbox",
@@ -120,6 +122,17 @@ export function App() {
   const [toolMode, setToolMode] = useState<ToolMode>("probe");
   const [brushRadius, setBrushRadius] = useState<number>(6);
 
+  // Stage 6: Three.js 3D viewport & STL/OBJ import state
+  const [view3DMode, setView3DMode] = useState<"3d" | "slice2d">("3d");
+  const [showSlice3D, setShowSlice3D] = useState<boolean>(true);
+  const [sliceOpacity3D, setSliceOpacity3D] = useState<number>(0.78);
+  const [showParticles3D, setShowParticles3D] = useState<boolean>(true);
+  const [showStreamlines3D, setShowStreamlines3D] = useState<boolean>(false);
+  const [meshVersion, setMeshVersion] = useState<number>(1);
+  const [customMeshName, setCustomMeshName] = useState<string | null>(null);
+  const [meshUploading, setMeshUploading] = useState<boolean>(false);
+  const [meshUploadError, setMeshUploadError] = useState<string | null>(null);
+
   const [renderFps, setRenderFps] = useState<number>(0);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [bandwidthMBps, setBandwidthMBps] = useState<number>(0);
@@ -127,8 +140,10 @@ export function App() {
 
   const latestFieldRef = useRef<BinaryFrame | null>(null);
   const latestObstacleRef = useRef<BinaryFrame | null>(null);
+  const latestParticlesRef = useRef<ParticlesFrame | null>(null);
   const canvasExportRef = useRef<HTMLCanvasElement | null>(null);
   const paintTriggerRef = useRef<(() => void) | null>(null);
+  const particlesTriggerRef = useRef<(() => void) | null>(null);
   const clientRef = useRef<SimWebSocketClient | null>(null);
   const lastSolverNameRef = useRef<string>("");
 
@@ -163,6 +178,12 @@ export function App() {
         if (hello.state.engineering) {
           setEngineering(hello.state.engineering);
         }
+        if (hello.state.mesh_version !== undefined) {
+          setMeshVersion(hello.state.mesh_version);
+        }
+        if (hello.state.custom_mesh_name !== undefined) {
+          setCustomMeshName(hello.state.custom_mesh_name);
+        }
         if (hello.history) {
           setHistory(hello.history);
         }
@@ -171,6 +192,9 @@ export function App() {
         }
         if (lastSolverNameRef.current !== hello.solver.name) {
           lastSolverNameRef.current = hello.solver.name;
+          if (hello.solver.dimension === 3) {
+            setView3DMode("3d");
+          }
           const activeSpec = hello.solver.fields.find(
             (f) => f.name === hello.state.active_field,
           );
@@ -183,6 +207,8 @@ export function App() {
         setSessionState(state);
         if (state.mode) setMode(state.mode);
         if (state.engineering) setEngineering(state.engineering);
+        if (state.mesh_version !== undefined) setMeshVersion(state.mesh_version);
+        if (state.custom_mesh_name !== undefined) setCustomMeshName(state.custom_mesh_name);
         if (historyCleared) setHistory([]);
       },
       onHistoryCleared: () => {
@@ -213,10 +239,21 @@ export function App() {
         };
         paintTriggerRef.current?.();
       },
+      onParticlesFrame: (frame) => {
+        latestParticlesRef.current = frame;
+        particlesTriggerRef.current?.();
+        statsWindowRef.current.bytes += frame.byteLength;
+      },
       onTelemetry: (tel) => {
         setTelemetry(tel);
         if (tel.engineering) {
           setEngineering(tel.engineering);
+        }
+        if (tel.mesh_version !== undefined) {
+          setMeshVersion((prev) => (prev === tel.mesh_version ? prev : tel.mesh_version!));
+        }
+        if (tel.custom_mesh_name !== undefined) {
+          setCustomMeshName(tel.custom_mesh_name);
         }
         if (tel.history_point) {
           const pt = tel.history_point;
@@ -325,6 +362,7 @@ export function App() {
   }, []);
 
   const handleSelectPreset3D = useCallback((payload: Preset3DUpdatePayload) => {
+    setMeshUploadError(null);
     setSessionState((prev) => ({
       ...prev,
       params: {
@@ -333,12 +371,50 @@ export function App() {
         ...(payload.naca_code !== undefined ? { naca_code: payload.naca_code } : {}),
         ...(payload.pitch_deg !== undefined ? { pitch_deg: payload.pitch_deg } : {}),
         ...(payload.yaw_deg !== undefined ? { yaw_deg: payload.yaw_deg } : {}),
+        ...(payload.roll_deg !== undefined ? { roll_deg: payload.roll_deg } : {}),
         ...(payload.size_ratio !== undefined ? { size_ratio: payload.size_ratio } : {}),
         ...(payload.span_ratio !== undefined ? { span_ratio: payload.span_ratio } : {}),
       },
     }));
     setHistory([]);
     clientRef.current?.setPreset3D(payload);
+  }, []);
+
+  const handleUploadMesh3D = useCallback(async (file: File) => {
+    setMeshUploading(true);
+    setMeshUploadError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const resp = await fetch("/api/3d/upload-mesh", {
+        method: "POST",
+        body: form,
+      });
+      const body = (await resp.json()) as {
+        status?: string;
+        error?: string;
+        mesh?: { filename: string; mesh_version: number };
+        state?: SessionState;
+      };
+      if (!resp.ok || body.error) {
+        setMeshUploadError(body.error ?? `Ошибка загрузки (${resp.status})`);
+        return;
+      }
+      if (body.state) {
+        setSessionState(body.state);
+      }
+      if (body.mesh) {
+        setCustomMeshName(body.mesh.filename);
+        setMeshVersion(body.mesh.mesh_version);
+      }
+      setHistory([]);
+    } catch (err) {
+      setMeshUploadError(
+        err instanceof Error ? err.message : "Сбой при загрузке 3D-модели.",
+      );
+    } finally {
+      setMeshUploading(false);
+    }
   }, []);
 
   const handleBrushStroke = useCallback(
@@ -449,35 +525,78 @@ export function App() {
       />
 
       <main className="flex flex-1 flex-col lg:min-h-0 lg:flex-row">
-        {/* Center Column: 2D Viewport + Engineering Live Charts Dock */}
+        {/* Center Column: 2D Canvas or 3D Three.js Viewport + Engineering Live Charts Dock */}
         <div className="flex min-w-0 flex-1 flex-col lg:min-h-0">
-          <CanvasViewport
-            latestFieldRef={latestFieldRef}
-            latestObstacleRef={latestObstacleRef}
-            canvasExportRef={canvasExportRef}
-            paintTriggerRef={paintTriggerRef}
-            hasFrame={hasFrame}
-            dimension={solver?.dimension ?? 2}
-            sliceAxis={sessionState.params.slice_axis ?? "xy"}
-            sliceIndex={
-              typeof sessionState.params.slice_index === "number"
-                ? sessionState.params.slice_index
-                : telemetry?.metrics?.slice_index
-            }
-            grid3d={solver?.grid_3d}
-            mode={mode}
-            unitMapping={engineering?.mapping}
-            colormapId={colormapId}
-            smoothRendering={smoothRendering}
-            showObstacle={showObstacle}
-            fieldSpec={activeFieldSpec}
-            probeData={probeData}
-            toolMode={toolMode}
-            brushRadius={brushRadius}
-            onBrushStroke={handleBrushStroke}
-            onProbeRequest={handleProbeRequest}
-            onProbeLeave={handleProbeLeave}
-          />
+          {solver?.dimension === 3 && view3DMode === "3d" ? (
+            <Viewport3D
+              latestFieldRef={latestFieldRef}
+              latestObstacleRef={latestObstacleRef}
+              latestParticlesRef={latestParticlesRef}
+              canvasExportRef={canvasExportRef}
+              paintTriggerRef={paintTriggerRef}
+              particlesTriggerRef={particlesTriggerRef}
+              theme={theme}
+              mode={mode}
+              unitMapping={engineering?.mapping}
+              colormapId={colormapId}
+              smoothRendering={smoothRendering}
+              fieldSpec={activeFieldSpec}
+              grid3d={
+                solver.grid_3d ?? [
+                  solver.width,
+                  solver.height,
+                  solver.depth ?? solver.height,
+                ]
+              }
+              sliceAxis={sessionState.params.slice_axis ?? "xy"}
+              sliceIndex={
+                typeof sessionState.params.slice_index === "number"
+                  ? sessionState.params.slice_index
+                  : telemetry?.metrics?.slice_index ??
+                    Math.round((solver.depth ?? 48) * 0.5)
+              }
+              meshVersion={meshVersion}
+              paused={sessionState.paused}
+              uInlet={Number(sessionState.params.u_inlet ?? 0.08)}
+              showSlice={showSlice3D}
+              sliceOpacity={sliceOpacity3D}
+              showObstacle3D={showObstacle}
+              showParticles={showParticles3D}
+              showStreamlines={showStreamlines3D}
+              onSwitchTo2DSlice={() => setView3DMode("slice2d")}
+            />
+          ) : (
+            <CanvasViewport
+              latestFieldRef={latestFieldRef}
+              latestObstacleRef={latestObstacleRef}
+              canvasExportRef={canvasExportRef}
+              paintTriggerRef={paintTriggerRef}
+              hasFrame={hasFrame}
+              dimension={solver?.dimension ?? 2}
+              sliceAxis={sessionState.params.slice_axis ?? "xy"}
+              sliceIndex={
+                typeof sessionState.params.slice_index === "number"
+                  ? sessionState.params.slice_index
+                  : telemetry?.metrics?.slice_index
+              }
+              grid3d={solver?.grid_3d}
+              mode={mode}
+              unitMapping={engineering?.mapping}
+              colormapId={colormapId}
+              smoothRendering={smoothRendering}
+              showObstacle={showObstacle}
+              fieldSpec={activeFieldSpec}
+              probeData={probeData}
+              toolMode={toolMode}
+              brushRadius={brushRadius}
+              onBrushStroke={handleBrushStroke}
+              onProbeRequest={handleProbeRequest}
+              onProbeLeave={handleProbeLeave}
+              onSwitchTo3DScene={
+                solver?.dimension === 3 ? () => setView3DMode("3d") : undefined
+              }
+            />
+          )}
 
           {mode === "engineering" && (
             <EngineeringDock
@@ -501,16 +620,28 @@ export function App() {
           colormapId={colormapId}
           smoothRendering={smoothRendering}
           showObstacle={showObstacle}
+          showSlice3D={showSlice3D}
+          sliceOpacity3D={sliceOpacity3D}
+          showParticles3D={showParticles3D}
+          showStreamlines3D={showStreamlines3D}
+          customMeshName={customMeshName}
+          meshUploading={meshUploading}
+          meshUploadError={meshUploadError}
           onSelectSolver={handleSelectSolver}
           onSelectField={handleSelectField}
           onSelectColormap={setColormapId}
           onSelectPreset={handleSelectPreset}
           onSelectPreset3D={handleSelectPreset3D}
+          onUploadMesh3D={handleUploadMesh3D}
           onUpdateEngineering={handleUpdateEngineering}
           onResize={handleResize}
           onParamChange={handleParamChange}
           onToggleSmooth={setSmoothRendering}
           onToggleObstacle={setShowObstacle}
+          onToggleSlice3D={setShowSlice3D}
+          onChangeSliceOpacity3D={setSliceOpacity3D}
+          onToggleParticles3D={setShowParticles3D}
+          onToggleStreamlines3D={setShowStreamlines3D}
         />
       </main>
 

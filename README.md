@@ -49,5 +49,5 @@ AEROLAB_ARCH=cpu backend/.venv/bin/pytest backend/tests
 - [x] Этап 3: Выбор физических методов в 2D (LBM BGK, LBM + Smagorinsky LES, 2D Stable Fluids, 2D Панельный метод с `Cp(x/c)` и `Cl`)
 - [x] Этап 4: Режим «Инженерный расчёт» (единицы СИ, `Cd`/`Cl`/`L/D`/`St`, графики сходимости, зонд в СИ, экспорт CSV/JSON/PNG, валидация `Re = 100` и `NACA 0012`)
 - [x] Этап 5: 3D-солверы на GPU (LBM D3Q19 + LES, Stable Fluids 3D, ортогональные срезы XY/XZ/YZ, Q-критерий, 3D-частицы/streamlines и 3D-силы `Cd`/`Cl`/`Cs`)
-- [ ] Этап 6: 3D-интерфейс (Three.js), импорт `.stl`/`.obj` и экспорт VTK (`.vti`)
+- [x] Этап 6: 3D-интерфейс (Three.js с орбитальной камерой, подвижными срезами, 3D-частицами и streamlines), импорт `.stl`/`.obj` (`trimesh`), пресет «Ракета», pitch/yaw/roll и экспорт VTK (`.vti`) для ParaView
 - [ ] Этап 7: Полировка, сохранение сцен и финальная документация
