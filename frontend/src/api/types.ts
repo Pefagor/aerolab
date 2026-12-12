@@ -24,6 +24,8 @@ export type Preset3DId =
 
 export type SliceAxis = "xy" | "xz" | "yz";
 
+export type SurfaceMode = "cp" | "speed" | "solid";
+
 export interface RuntimeInfo {
   arch: string;
   device_label: string;
@@ -151,6 +153,8 @@ export interface SessionState {
   engineering?: EngineeringPayload;
   custom_mesh_name?: string | null;
   mesh_version?: number;
+  surface_mode?: SurfaceMode;
+  stream_particles?: boolean;
 }
 
 export interface HelloMessage {
@@ -185,6 +189,7 @@ export interface TelemetryMessage {
   history_point?: HistoryPoint | null;
   mesh_version?: number;
   custom_mesh_name?: string | null;
+  surface_mode?: SurfaceMode;
   metrics: {
     reynolds?: number;
     tau?: number;
@@ -268,6 +273,18 @@ export interface ParticlesFrame {
   seq: number;
   byteLength: number;
   data: Float32Array; // interleaved [x, y, z, speed] length = count * 4
+}
+
+export interface SurfaceFrame {
+  count: number;
+  modeId: number; // 0 = cp, 1 = speed
+  minVal: number;
+  maxVal: number;
+  step: number;
+  computeMs: number;
+  seq: number;
+  byteLength: number;
+  data: Uint8Array;
 }
 
 export type ColormapId = "turbo" | "viridis" | "rdbu" | "inferno" | "smoke";

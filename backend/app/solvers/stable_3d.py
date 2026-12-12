@@ -30,9 +30,11 @@ from app.solvers.field_3d_ops import (
     _sample_vel_3d,
     advect_particles_3d_kernel,
     compute_streamlines_3d_kernel,
+    compute_upstream_p_ref_kernel,
     extract_slice_3d_kernel,
     extract_volume_3d_kernel,
     init_particles_3d_kernel,
+    sample_surface_scalar_3d_kernel,
 )
 
 
@@ -43,6 +45,9 @@ def _sf3d_init_kernel(
     uz: ti.types.ndarray(dtype=ti.f32, ndim=3),
     p: ti.types.ndarray(dtype=ti.f32, ndim=3),
     obs: ti.types.ndarray(dtype=ti.i32, ndim=3),
+    nx: ti.i32,
+    ny: ti.i32,
+    nz: ti.i32,
     u_in: ti.f32,
 ):
     for i, j, k in ux:
@@ -52,9 +57,22 @@ def _sf3d_init_kernel(
             uy[i, j, k] = 0.0
             uz[i, j, k] = 0.0
         else:
+            uy0 = 0.0
+            uz0 = 0.0
+            x_frac = (ti.cast(i, ti.f32) + 0.5) / ti.cast(nx, ti.f32)
+            if 0.44 <= x_frac <= 0.66:
+                y_frac = (ti.cast(j, ti.f32) + 0.5) / ti.cast(ny, ti.f32)
+                z_frac = (ti.cast(k, ti.f32) + 0.5) / ti.cast(nz, ti.f32)
+                env = ti.sin((x_frac - 0.44) / 0.22 * 3.14159265)
+                uy0 = 0.014 * u_in * env * ti.sin(2.0 * 3.14159265 * y_frac) * ti.cos(
+                    2.0 * 3.14159265 * z_frac
+                )
+                uz0 = 0.010 * u_in * env * ti.cos(2.0 * 3.14159265 * y_frac) * ti.sin(
+                    2.0 * 3.14159265 * z_frac
+                )
             ux[i, j, k] = u_in
-            uy[i, j, k] = 0.0
-            uz[i, j, k] = 0.0
+            uy[i, j, k] = uy0
+            uz[i, j, k] = uz0
 
 
 @ti.kernel
@@ -96,14 +114,14 @@ def _sf3d_advect_vel_kernel(
         v0 = uy_src[i, j, k]
         w0 = uz_src[i, j, k]
 
-        mx = ti.cast(i, ti.f32) - 0.5 * dt * u0
-        my = ti.cast(j, ti.f32) - 0.5 * dt * v0
-        mz = ti.cast(k, ti.f32) - 0.5 * dt * w0
+        mx = ti.cast(i, ti.f32) + 0.5 - 0.5 * dt * u0
+        my = ti.cast(j, ti.f32) + 0.5 - 0.5 * dt * v0
+        mz = ti.cast(k, ti.f32) + 0.5 - 0.5 * dt * w0
         vm = _sample_vel_3d(ux_src, uy_src, uz_src, nx, ny, nz, mx, my, mz)
 
-        bx = ti.cast(i, ti.f32) - dt * vm[0]
-        by = ti.cast(j, ti.f32) - dt * vm[1]
-        bz = ti.cast(k, ti.f32) - dt * vm[2]
+        bx = ti.cast(i, ti.f32) + 0.5 - dt * vm[0]
+        by = ti.cast(j, ti.f32) + 0.5 - dt * vm[1]
+        bz = ti.cast(k, ti.f32) + 0.5 - dt * vm[2]
         v_adv = _sample_vel_3d(ux_src, uy_src, uz_src, nx, ny, nz, bx, by, bz)
 
         nx_u = v_adv[0]
@@ -584,6 +602,15 @@ class StableFluids3DSolver(BaseSolver):
         }
         self._stats_nd = ti.ndarray(dtype=ti.f32, shape=(nx, 7))
         self._particles_nd = ti.ndarray(dtype=ti.f32, shape=(self._n_particles, 4))
+        self._vol_nd: Any = None
+        self._p_ref_nd = ti.ndarray(dtype=ti.f32, shape=(1,))
+        self._stream_cache_key: tuple[int, int] = (0, 0)
+        self._stream_lines_nd: Any = None
+        self._stream_len_nd: Any = None
+        self._surf_n_verts: int = 0
+        self._surf_verts_nd: Any = None
+        self._surf_norms_nd: Any = None
+        self._surf_q_nd: Any = None
 
         self._vel_idx = 0
         self._p_idx = 0
@@ -607,6 +634,9 @@ class StableFluids3DSolver(BaseSolver):
             self._uz_bufs[0],
             self._p_bufs[0],
             self._obs_nd,
+            self.width,
+            self.height,
+            self.depth,
             self._u_inlet,
         )
         self._ux_prev_nd.copy_from(self._ux_bufs[0])
@@ -872,19 +902,7 @@ class StableFluids3DSolver(BaseSolver):
             )
             self.step_count += 1
 
-        # Update divergence after projection for accurate diagnostics
-        _sf3d_divergence_kernel(
-            self._ux_bufs[self._vel_idx],
-            self._uy_bufs[self._vel_idx],
-            self._uz_bufs[self._vel_idx],
-            self._div_nd,
-            self._obs_nd,
-            self.width,
-            self.height,
-            self.depth,
-        )
-
-        # Advect 3D tracer particles on GPU
+        # Advect 3D tracer particles on GPU (post-projection divergence computed on demand in get_metrics)
         advect_particles_3d_kernel(
             self._particles_nd,
             self._ux_bufs[self._vel_idx],
@@ -937,6 +955,7 @@ class StableFluids3DSolver(BaseSolver):
 
         out_f32 = self._slice_f32[ax]
         out_q = self._slice_q[ax]
+        inv_dt = 1.0 / max(self._dt, 1e-6)
         extract_slice_3d_kernel(
             self._ux_bufs[self._vel_idx],
             self._uy_bufs[self._vel_idx],
@@ -952,6 +971,7 @@ class StableFluids3DSolver(BaseSolver):
             slice_idx,
             spec.field_id,
             0,
+            inv_dt,
             min_val,
             inv_span,
         )
@@ -979,22 +999,88 @@ class StableFluids3DSolver(BaseSolver):
 
     def get_volume_f32(self, field_name: str = "speed") -> np.ndarray:
         spec, _, _ = self._field_spec_and_bounds(field_name)
-        vol_nd = ti.ndarray(dtype=ti.f32, shape=(self.width, self.height, self.depth))
+        if self._vol_nd is None:
+            self._vol_nd = ti.ndarray(dtype=ti.f32, shape=(self.width, self.height, self.depth))
+        inv_dt = 1.0 / max(self._dt, 1e-6)
         extract_volume_3d_kernel(
             self._ux_bufs[self._vel_idx],
             self._uy_bufs[self._vel_idx],
             self._uz_bufs[self._vel_idx],
             self._p_bufs[self._p_idx],
             self._obs_nd,
-            vol_nd,
+            self._vol_nd,
             self.width,
             self.height,
             self.depth,
             spec.field_id,
             0,
+            inv_dt,
         )
         ti.sync()
-        return vol_nd.to_numpy().astype(np.float32, copy=False)
+        return self._vol_nd.to_numpy().astype(np.float32, copy=False)
+
+    def set_display_mesh(self, positions_centered: np.ndarray, normals: np.ndarray) -> None:
+        pos = np.asarray(positions_centered, dtype=np.float32)
+        nrm = np.asarray(normals, dtype=np.float32)
+        n = int(pos.shape[0]) if pos.ndim == 2 and pos.shape[1] == 3 else 0
+        if n == 0 or nrm.shape != (n, 3):
+            self._surf_n_verts = 0
+            return
+        shift = np.array([0.5 * self.width, 0.5 * self.height, 0.5 * self.depth], dtype=np.float32)
+        phys_verts = np.ascontiguousarray(pos + shift, dtype=np.float32)
+        unit_norms = np.ascontiguousarray(nrm, dtype=np.float32)
+        if self._surf_verts_nd is None or self._surf_n_verts != n:
+            self._surf_verts_nd = ti.ndarray(dtype=ti.f32, shape=(n, 3))
+            self._surf_norms_nd = ti.ndarray(dtype=ti.f32, shape=(n, 3))
+            self._surf_q_nd = ti.ndarray(dtype=ti.i32, shape=(n,))
+        self._surf_verts_nd.from_numpy(phys_verts)
+        self._surf_norms_nd.from_numpy(unit_norms)
+        self._surf_n_verts = n
+
+    def get_surface_scalar_u8(self, mode: str = "cp") -> tuple[np.ndarray, float, float] | None:
+        if self._surf_n_verts <= 0 or self._surf_verts_nd is None:
+            return None
+        mode_id = 1 if mode == "speed" else 0
+        if mode_id == 0:
+            min_v, max_v = -1.6, 1.2
+        else:
+            min_v, max_v = 0.0, 1.65
+        inv_span = 1.0 / (max_v - min_v)
+        inv_dt = 1.0 / max(self._dt, 1e-6)
+        sample_i = min(self.width - 2, max(2, 6))
+        compute_upstream_p_ref_kernel(
+            self._p_bufs[self._p_idx],
+            self._obs_nd,
+            self.height,
+            self.depth,
+            sample_i,
+            0,
+            inv_dt,
+            self._p_ref_nd,
+        )
+        sample_surface_scalar_3d_kernel(
+            self._surf_verts_nd,
+            self._surf_norms_nd,
+            self._ux_bufs[self._vel_idx],
+            self._uy_bufs[self._vel_idx],
+            self._uz_bufs[self._vel_idx],
+            self._p_bufs[self._p_idx],
+            self._obs_nd,
+            self.width,
+            self.height,
+            self.depth,
+            self._surf_n_verts,
+            0,
+            inv_dt,
+            self._p_ref_nd,
+            self._u_inlet,
+            mode_id,
+            min_v,
+            inv_span,
+            self._surf_q_nd,
+        )
+        ti.sync()
+        return self._surf_q_nd.to_numpy().astype(np.uint8), min_v, max_v
 
     def get_particles(self) -> np.ndarray:
         return self._particles_nd.to_numpy().astype(np.float32, copy=False)
@@ -1004,23 +1090,25 @@ class StableFluids3DSolver(BaseSolver):
         *,
         n_rows: int = 6,
         n_cols: int = 6,
-        max_steps: int = 72,
-        step_len: float = 1.5,
+        max_steps: int = 96,
+        step_len: float = 1.25,
     ) -> list[np.ndarray]:
         nr = max(2, min(12, int(n_rows)))
         nc = max(2, min(12, int(n_cols)))
-        ms = max(8, min(160, int(max_steps)))
+        ms = max(8, min(200, int(max_steps)))
         n_lines = nr * nc
-        lines_nd = ti.ndarray(dtype=ti.f32, shape=(n_lines, ms, 4))
-        lengths_nd = ti.ndarray(dtype=ti.i32, shape=(n_lines,))
+        if self._stream_cache_key != (n_lines, ms) or self._stream_lines_nd is None:
+            self._stream_lines_nd = ti.ndarray(dtype=ti.f32, shape=(n_lines, ms, 4))
+            self._stream_len_nd = ti.ndarray(dtype=ti.i32, shape=(n_lines,))
+            self._stream_cache_key = (n_lines, ms)
 
         compute_streamlines_3d_kernel(
             self._ux_bufs[self._vel_idx],
             self._uy_bufs[self._vel_idx],
             self._uz_bufs[self._vel_idx],
             self._obs_nd,
-            lines_nd,
-            lengths_nd,
+            self._stream_lines_nd,
+            self._stream_len_nd,
             self.width,
             self.height,
             self.depth,
@@ -1030,8 +1118,8 @@ class StableFluids3DSolver(BaseSolver):
             float(step_len),
         )
         ti.sync()
-        lines_np = lines_nd.to_numpy()
-        lengths_np = lengths_nd.to_numpy()
+        lines_np = self._stream_lines_nd.to_numpy()
+        lengths_np = self._stream_len_nd.to_numpy()
         return [
             lines_np[idx, : int(lengths_np[idx])].astype(np.float32, copy=False)
             for idx in range(n_lines)
@@ -1039,6 +1127,17 @@ class StableFluids3DSolver(BaseSolver):
         ]
 
     def get_metrics(self) -> dict[str, Any]:
+        # Recompute post-projection divergence on demand for accurate telemetry
+        _sf3d_divergence_kernel(
+            self._ux_bufs[self._vel_idx],
+            self._uy_bufs[self._vel_idx],
+            self._uz_bufs[self._vel_idx],
+            self._div_nd,
+            self._obs_nd,
+            self.width,
+            self.height,
+            self.depth,
+        )
         _sf3d_stats_and_forces_kernel(
             self._ux_bufs[self._vel_idx],
             self._uy_bufs[self._vel_idx],
@@ -1055,12 +1154,14 @@ class StableFluids3DSolver(BaseSolver):
             self._stats_nd,
         )
         ti.sync()
+        inv_dt = 1.0 / max(self._dt, 1e-6)
         stats_np = self._stats_nd.to_numpy()
         max_u = float(stats_np[:, 0].max()) if stats_np.size else 0.0
         max_div = float(stats_np[:, 1].max()) if stats_np.size else 0.0
-        fx_lat = float(stats_np[:, 2].sum()) if stats_np.size else 0.0
-        fy_lat = float(stats_np[:, 3].sum()) if stats_np.size else 0.0
-        fz_lat = float(stats_np[:, 4].sum()) if stats_np.size else 0.0
+        # Convert pressure impulse phi = p * dt back to true physical pressure force (fixes 2.22x bias)
+        fx_lat = (float(stats_np[:, 2].sum()) * inv_dt) if stats_np.size else 0.0
+        fy_lat = (float(stats_np[:, 3].sum()) * inv_dt) if stats_np.size else 0.0
+        fz_lat = (float(stats_np[:, 4].sum()) * inv_dt) if stats_np.size else 0.0
         sum_diff2 = max(0.0, float(stats_np[:, 5].sum())) if stats_np.size else 0.0
         sum_u2 = max(0.0, float(stats_np[:, 6].sum())) if stats_np.size else 0.0
 
@@ -1129,7 +1230,7 @@ class StableFluids3DSolver(BaseSolver):
         ux = float(ux_b[i, j, k])
         uy = float(uy_b[i, j, k])
         uz = float(uz_b[i, j, k])
-        pressure = float(self._p_bufs[self._p_idx][i, j, k])
+        pressure = float(self._p_bufs[self._p_idx][i, j, k]) / max(self._dt, 1e-6)
         speed = math.sqrt(ux * ux + uy * uy + uz * uz)
 
         vort = 0.0

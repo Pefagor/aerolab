@@ -871,6 +871,15 @@ class StableFluids2DSolver(BaseSolver):
         )
 
     def get_metrics(self) -> dict[str, Any]:
+        # Recompute post-projection divergence so max_div reflects true incompressibility
+        _sf_divergence_kernel(
+            self._ux_bufs[self._vel_idx],
+            self._uy_bufs[self._vel_idx],
+            self._div_nd,
+            self._obs_nd,
+            self.width,
+            self.height,
+        )
         _sf_stats_and_forces_kernel(
             self._ux_bufs[self._vel_idx],
             self._uy_bufs[self._vel_idx],

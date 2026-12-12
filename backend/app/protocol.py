@@ -16,6 +16,7 @@ FRAME_TYPE_FIELD_U8: Final[int] = 1
 FRAME_TYPE_FIELD_F32: Final[int] = 2
 FRAME_TYPE_OBSTACLE_U8: Final[int] = 3
 FRAME_TYPE_PARTICLES_F32: Final[int] = 4
+FRAME_TYPE_SURFACE_U8: Final[int] = 5
 
 # Header layout (40 bytes, little-endian, 4-byte aligned):
 #   magic       uint32  (4)
@@ -178,6 +179,37 @@ def encode_particles_f32(
     return header + contiguous.tobytes()
 
 
+def encode_surface_u8(
+    data: np.ndarray,
+    *,
+    step: int,
+    mode_id: int,
+    min_val: float,
+    max_val: float,
+    compute_ms: float,
+    seq: int,
+) -> bytes:
+    """Pack a 1D uint8 per-vertex surface scalar array (Cp or speed) for smooth 3D CAD meshes."""
+    if data.ndim != 1 or data.dtype != np.uint8:
+        raise ValueError(f"Expected 1D uint8 array, got shape={data.shape}, dtype={data.dtype}")
+    contiguous = np.ascontiguousarray(data)
+    n_verts = int(contiguous.shape[0])
+    header = HEADER_STRUCT.pack(
+        FRAME_MAGIC,
+        PROTOCOL_VERSION,
+        FRAME_TYPE_SURFACE_U8,
+        n_verts,
+        1,
+        step,
+        mode_id,
+        float(min_val),
+        float(max_val),
+        float(compute_ms),
+        seq,
+    )
+    return header + contiguous.tobytes()
+
+
 def decode_frame(raw: bytes) -> DecodedFrame:
     """Decode a binary AeroLab frame into metadata and a 2D numpy array."""
     if len(raw) < HEADER_SIZE:
@@ -216,6 +248,11 @@ def decode_frame(raw: bytes) -> DecodedFrame:
         if len(body) != expected:
             raise ValueError(f"Payload size mismatch: {len(body)} != {expected}")
         payload = np.frombuffer(body, dtype="<f4").reshape((width, height))
+    elif frame_type == FRAME_TYPE_SURFACE_U8:
+        expected = width
+        if len(body) != expected:
+            raise ValueError(f"Payload size mismatch: {len(body)} != {expected}")
+        payload = np.frombuffer(body, dtype=np.uint8)
     else:
         raise ValueError(f"Unknown frame type: {frame_type}")
 

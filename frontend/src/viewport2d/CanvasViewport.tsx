@@ -4,12 +4,17 @@ import type {
   BinaryFrame,
   ColormapId,
   FieldSpec,
+  PresetId,
   ProbeData,
   SliceAxis,
   ToolMode,
   UnitMapping,
 } from "../api/types";
-import { COLORMAPS, renderScalarFieldToRgba } from "./colormaps";
+import {
+  COLORMAPS,
+  dilateFluidIntoSolidRgba,
+  renderScalarFieldToRgba,
+} from "./colormaps";
 
 interface CanvasViewportProps {
   latestFieldRef: React.MutableRefObject<BinaryFrame | null>;
@@ -21,6 +26,13 @@ interface CanvasViewportProps {
   sliceAxis?: SliceAxis;
   sliceIndex?: number;
   grid3d?: [number, number, number];
+  preset?: PresetId;
+  nacaCode?: string;
+  aoaDeg?: number;
+  sizeRatio?: number;
+  centerXRatio?: number;
+  centerYRatio?: number;
+  hasCustomBrush?: boolean;
   mode: AppMode;
   unitMapping: UnitMapping | undefined;
   colormapId: ColormapId;
@@ -69,6 +81,212 @@ function getDisplayScale(
   return { factor: 1, units: defaultUnits };
 }
 
+function parseNaca4(code: string): [number, number, number] {
+  const digits = code.replace(/\D/g, "");
+  const clean = digits.length === 4 ? digits : "0012";
+  const m = parseInt(clean[0], 10) / 100;
+  const p = parseInt(clean[1], 10) / 10;
+  const t = Math.max(4, Math.min(35, parseInt(clean.slice(2, 4), 10))) / 100;
+  return [m, p, t];
+}
+
+/**
+ * Draw razor-sharp native-DPR analytical 2D vector obstacle contour matching shapes_2d.py.
+ */
+function drawVectorObstacle2D(
+  ctx: CanvasRenderingContext2D,
+  gridW: number,
+  gridH: number,
+  canvasW: number,
+  canvasH: number,
+  dpr: number,
+  preset: PresetId,
+  nacaCode: string,
+  aoaDeg: number,
+  sizeRatio: number,
+  centerXRatio: number,
+  centerYRatio: number,
+): void {
+  if (preset === "empty") return;
+
+  const sx = canvasW / gridW;
+  const sy = canvasH / gridH;
+  const cxPhys = Math.max(0.12, Math.min(0.75, centerXRatio)) * gridW;
+  const cyPhys = Math.max(0.15, Math.min(0.85, centerYRatio)) * gridH;
+  const sr = Math.max(0.06, Math.min(0.45, sizeRatio));
+
+  const toCanvasX = (xPhys: number) => xPhys * sx;
+  const toCanvasY = (yPhys: number) => (gridH - yPhys) * sy;
+
+  ctx.save();
+  ctx.beginPath();
+
+  let chordLe: [number, number] | null = null;
+  let chordTe: [number, number] | null = null;
+
+  if (preset === "cylinder") {
+    const radius = 0.5 * Math.max(8.0, sr * gridH);
+    ctx.ellipse(
+      toCanvasX(cxPhys),
+      toCanvasY(cyPhys),
+      radius * sx,
+      radius * sy,
+      0,
+      0,
+      Math.PI * 2,
+    );
+  } else if (preset === "naca") {
+    const chord = Math.max(24.0, sr * gridW * 0.95);
+    const [m, p, t] = parseNaca4(nacaCode);
+    const nPts = 96;
+    const rad = (-aoaDeg * Math.PI) / 180;
+    const cosA = Math.cos(rad);
+    const sinA = Math.sin(rad);
+
+    const rotToCanvas = (lx: number, ly: number): [number, number] => {
+      const px = lx * cosA - ly * sinA + cxPhys;
+      const py = lx * sinA + ly * cosA + cyPhys;
+      return [toCanvasX(px), toCanvasY(py)];
+    };
+
+    const xu = new Float64Array(nPts);
+    const yu = new Float64Array(nPts);
+    const xl = new Float64Array(nPts);
+    const yl = new Float64Array(nPts);
+
+    for (let i = 0; i < nPts; i++) {
+      const beta = (Math.PI * i) / (nPts - 1);
+      const x = 0.5 * (1 - Math.cos(beta));
+      const yt =
+        5 *
+        t *
+        (0.2969 * Math.sqrt(x) -
+          0.126 * x -
+          0.3516 * x * x +
+          0.2843 * x * x * x -
+          0.1036 * x * x * x * x);
+
+      let yc = 0;
+      let theta = 0;
+      if (m > 0 && p > 0 && p < 1) {
+        if (x < p) {
+          yc = (m / (p * p)) * (2 * p * x - x * x);
+          theta = Math.atan(((2 * m) / (p * p)) * (p - x));
+        } else {
+          const omp = 1 - p;
+          yc = (m / (omp * omp)) * (1 - 2 * p + 2 * p * x - x * x);
+          theta = Math.atan(((2 * m) / (omp * omp)) * (p - x));
+        }
+      }
+
+      xu[i] = (x - yt * Math.sin(theta) - 0.25) * chord;
+      yu[i] = (yc + yt * Math.cos(theta)) * chord;
+      xl[i] = (x + yt * Math.sin(theta) - 0.25) * chord;
+      yl[i] = (yc - yt * Math.cos(theta)) * chord;
+    }
+
+    const [x0, y0] = rotToCanvas(xu[nPts - 1], yu[nPts - 1]);
+    ctx.moveTo(x0, y0);
+    for (let i = nPts - 2; i >= 0; i--) {
+      const [cxp, cyp] = rotToCanvas(xu[i], yu[i]);
+      ctx.lineTo(cxp, cyp);
+    }
+    for (let i = 1; i < nPts; i++) {
+      const [cxp, cyp] = rotToCanvas(xl[i], yl[i]);
+      ctx.lineTo(cxp, cyp);
+    }
+    ctx.closePath();
+
+    chordLe = rotToCanvas(-0.25 * chord, 0);
+    chordTe = rotToCanvas(0.75 * chord, 0);
+  } else if (preset === "square" || preset === "wedge") {
+    const rad = (-aoaDeg * Math.PI) / 180;
+    const cosA = Math.cos(rad);
+    const sinA = Math.sin(rad);
+    let localVerts: Array<[number, number]>;
+    if (preset === "square") {
+      const half = 0.5 * Math.max(8.0, sr * gridH);
+      localVerts = [
+        [-half, -half],
+        [half, -half],
+        [half, half],
+        [-half, half],
+      ];
+    } else {
+      const baseH = Math.max(10.0, sr * gridH);
+      const len = baseH * 1.45;
+      localVerts = [
+        [-0.55 * len, 0],
+        [0.45 * len, -0.5 * baseH],
+        [0.45 * len, 0.5 * baseH],
+      ];
+    }
+    localVerts.forEach(([lx, ly], idx) => {
+      const px = lx * cosA - ly * sinA + cxPhys;
+      const py = lx * sinA + ly * cosA + cyPhys;
+      const cxp = toCanvasX(px);
+      const cyp = toCanvasY(py);
+      if (idx === 0) ctx.moveTo(cxp, cyp);
+      else ctx.lineTo(cxp, cyp);
+    });
+    ctx.closePath();
+  }
+
+  // Matte scientific body fill + crisp dark rim
+  ctx.fillStyle = "#444a54";
+  ctx.fill();
+  ctx.lineWidth = Math.max(1.2, 1.35 * dpr);
+  ctx.strokeStyle = "#181b20";
+  ctx.lineJoin = "round";
+  ctx.stroke();
+
+  // Subtle dashed chord reference line & quarter-chord pivot on NACA airfoils
+  if (chordLe && chordTe) {
+    ctx.beginPath();
+    ctx.setLineDash([3 * dpr, 3 * dpr]);
+    ctx.moveTo(chordLe[0], chordLe[1]);
+    ctx.lineTo(chordTe[0], chordTe[1]);
+    ctx.lineWidth = Math.max(0.8, 0.85 * dpr);
+    ctx.strokeStyle = "rgba(241, 245, 249, 0.34)";
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(toCanvasX(cxPhys), toCanvasY(cyPhys), 2.0 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(241, 245, 249, 0.65)";
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+const MASK_EDGE_U32 = (255 << 24) | (32 << 16) | (27 << 8) | 24;
+const MASK_FILL_U32 = (255 << 24) | (84 << 16) | (74 << 8) | 68;
+
+function paintObstacleMaskOverlay(
+  obsMask: Uint8Array,
+  width: number,
+  height: number,
+  rgbaOut: Uint8ClampedArray,
+): void {
+  const total = width * height;
+  const out32 = new Uint32Array(rgbaOut.buffer, rgbaOut.byteOffset, total);
+  for (let i = 0; i < total; i++) {
+    if (obsMask[i] === 0) {
+      out32[i] = 0;
+    } else {
+      const row = (i / width) | 0;
+      const col = i - row * width;
+      const isEdge =
+        (col > 0 && obsMask[i - 1] === 0) ||
+        (col + 1 < width && obsMask[i + 1] === 0) ||
+        (row > 0 && obsMask[i - width] === 0) ||
+        (row + 1 < height && obsMask[i + width] === 0);
+      out32[i] = isEdge ? MASK_EDGE_U32 : MASK_FILL_U32;
+    }
+  }
+}
+
 export function CanvasViewport({
   latestFieldRef,
   latestObstacleRef,
@@ -79,6 +297,13 @@ export function CanvasViewport({
   sliceAxis = "xy",
   sliceIndex,
   grid3d,
+  preset = "cylinder",
+  nacaCode = "2412",
+  aoaDeg = 0,
+  sizeRatio = 0.22,
+  centerXRatio = 0.28,
+  centerYRatio = 0.5,
+  hasCustomBrush = false,
   mode,
   unitMapping,
   colormapId,
@@ -96,6 +321,12 @@ export function CanvasViewport({
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const imageDataRef = useRef<ImageData | null>(null);
+  const obsOffscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const obsImageDataRef = useRef<ImageData | null>(null);
+  const cachedSizeRef = useRef<{ width: number; height: number }>({
+    width: 768,
+    height: 384,
+  });
   const lastProbeTimeRef = useRef<number>(0);
 
   const dragRef = useRef<{
@@ -124,14 +355,61 @@ export function CanvasViewport({
   } | null>(null);
 
   useEffect(() => {
-    canvasExportRef.current = displayCanvasRef.current;
+    const canvas = displayCanvasRef.current;
+    canvasExportRef.current = canvas;
+    if (!canvas) return;
+
+    const updateCachedSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        cachedSizeRef.current = { width: rect.width, height: rect.height };
+      }
+    };
+    updateCachedSize();
+
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cr = entry.contentRect;
+        if (cr.width > 0 && cr.height > 0) {
+          cachedSizeRef.current = { width: cr.width, height: cr.height };
+          paintNow.current();
+        }
+      }
+    });
+    ro.observe(canvas);
+
     return () => {
+      ro.disconnect();
       canvasExportRef.current = null;
     };
   }, [canvasExportRef]);
 
-  const renderConfigRef = useRef({ colormapId, smoothRendering, showObstacle });
-  renderConfigRef.current = { colormapId, smoothRendering, showObstacle };
+  const renderConfigRef = useRef({
+    colormapId,
+    smoothRendering,
+    showObstacle,
+    dimension,
+    preset,
+    nacaCode,
+    aoaDeg,
+    sizeRatio,
+    centerXRatio,
+    centerYRatio,
+    hasCustomBrush,
+  });
+  renderConfigRef.current = {
+    colormapId,
+    smoothRendering,
+    showObstacle,
+    dimension,
+    preset,
+    nacaCode,
+    aoaDeg,
+    sizeRatio,
+    centerXRatio,
+    centerYRatio,
+    hasCustomBrush,
+  };
 
   const paintNow = useRef<() => void>(() => {});
   paintNow.current = () => {
@@ -168,6 +446,14 @@ export function CanvasViewport({
 
     const cfg = renderConfigRef.current;
     const cmap = COLORMAPS[cfg.colormapId];
+    const useVectorOverlay =
+      cfg.dimension === 2 &&
+      cfg.showObstacle &&
+      !cfg.hasCustomBrush &&
+      cfg.preset !== "empty";
+
+    // Always render fluid field cleanly (dilating nearest fluid RGB into solid cells)
+    // so bilinear upscaling NEVER bleeds gray solid pixels into the fluid boundary layer!
     renderScalarFieldToRgba(
       field.payload,
       obstacleMask,
@@ -175,14 +461,31 @@ export function CanvasViewport({
       height,
       cmap.lut,
       imageDataRef.current.data,
-      cfg.showObstacle,
+      false,
     );
+    if (obstacleMask && cfg.showObstacle) {
+      dilateFluidIntoSolidRgba(
+        imageDataRef.current.data,
+        obstacleMask,
+        width,
+        height,
+        false,
+      );
+    }
     offCtx.putImageData(imageDataRef.current, 0, 0);
 
-    const rect = displayCanvas.getBoundingClientRect();
+    // Use ResizeObserver-cached CSS dimensions (zero DOM layout reflow per frame!)
+    let cssW = cachedSizeRef.current.width;
+    let cssH = cachedSizeRef.current.height;
+    if (cssW <= 1 || cssH <= 1) {
+      const rect = displayCanvas.getBoundingClientRect();
+      cssW = rect.width || width;
+      cssH = rect.height || height;
+      cachedSizeRef.current = { width: cssW, height: cssH };
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const targetW = Math.max(1, Math.round(rect.width * dpr));
-    const targetH = Math.max(1, Math.round(rect.height * dpr));
+    const targetW = Math.max(1, Math.round(cssW * dpr));
+    const targetH = Math.max(1, Math.round(cssH * dpr));
     if (displayCanvas.width !== targetW || displayCanvas.height !== targetH) {
       displayCanvas.width = targetW;
       displayCanvas.height = targetH;
@@ -195,6 +498,52 @@ export function CanvasViewport({
     ctx.imageSmoothingQuality = "high";
     ctx.clearRect(0, 0, displayCanvas.width, displayCanvas.height);
     ctx.drawImage(offscreen, 0, 0, displayCanvas.width, displayCanvas.height);
+
+    // Composite crisp Retina vector obstacle OR halo-free mask overlay on top
+    if (cfg.showObstacle) {
+      if (useVectorOverlay) {
+        drawVectorObstacle2D(
+          ctx,
+          width,
+          height,
+          displayCanvas.width,
+          displayCanvas.height,
+          dpr,
+          cfg.preset,
+          cfg.nacaCode,
+          cfg.aoaDeg,
+          cfg.sizeRatio,
+          cfg.centerXRatio,
+          cfg.centerYRatio,
+        );
+      } else if (obstacleMask) {
+        let obsOff = obsOffscreenRef.current;
+        if (!obsOff) {
+          obsOff = document.createElement("canvas");
+          obsOffscreenRef.current = obsOff;
+        }
+        if (obsOff.width !== width || obsOff.height !== height) {
+          obsOff.width = width;
+          obsOff.height = height;
+          obsImageDataRef.current = null;
+        }
+        const obsCtx = obsOff.getContext("2d");
+        if (obsCtx) {
+          if (!obsImageDataRef.current) {
+            obsImageDataRef.current = obsCtx.createImageData(width, height);
+          }
+          paintObstacleMaskOverlay(
+            obstacleMask,
+            width,
+            height,
+            obsImageDataRef.current.data,
+          );
+          obsCtx.putImageData(obsImageDataRef.current, 0, 0);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(obsOff, 0, 0, displayCanvas.width, displayCanvas.height);
+        }
+      }
+    }
 
     setBounds((prev) =>
       prev.min === field.minVal &&
@@ -215,7 +564,21 @@ export function CanvasViewport({
 
   useEffect(() => {
     paintNow.current();
-  }, [hasFrame, colormapId, smoothRendering, showObstacle, mode]);
+  }, [
+    hasFrame,
+    colormapId,
+    smoothRendering,
+    showObstacle,
+    mode,
+    dimension,
+    preset,
+    nacaCode,
+    aoaDeg,
+    sizeRatio,
+    centerXRatio,
+    centerYRatio,
+    hasCustomBrush,
+  ]);
 
   const clientToGrid = (clientX: number, clientY: number) => {
     const field = latestFieldRef.current;

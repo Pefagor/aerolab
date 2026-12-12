@@ -9,6 +9,7 @@ import type {
   PresetId,
   ProbeData,
   SessionState,
+  SurfaceFrame,
   TelemetryMessage,
 } from "./types";
 
@@ -19,6 +20,7 @@ export const FRAME_TYPE_FIELD_U8 = 1;
 export const FRAME_TYPE_FIELD_F32 = 2;
 export const FRAME_TYPE_OBSTACLE_U8 = 3;
 export const FRAME_TYPE_PARTICLES_F32 = 4;
+export const FRAME_TYPE_SURFACE_U8 = 5;
 
 export interface SimClientCallbacks {
   onStatus: (status: ConnectionStatus) => void;
@@ -28,6 +30,7 @@ export interface SimClientCallbacks {
   onFieldFrame: (frame: BinaryFrame) => void;
   onObstacleFrame: (frame: BinaryFrame) => void;
   onParticlesFrame?: (frame: ParticlesFrame) => void;
+  onSurfaceFrame?: (frame: SurfaceFrame) => void;
   onTelemetry: (telemetry: TelemetryMessage) => void;
   onProbeResult: (probe: ProbeData) => void;
   onRtt: (rttMs: number) => void;
@@ -66,6 +69,33 @@ export function parseParticlesFrame(buffer: ArrayBuffer): ParticlesFrame | null 
   if (cols !== 4 || buffer.byteLength < HEADER_SIZE + floatsNeeded * 4) return null;
   const data = new Float32Array(buffer, HEADER_SIZE, floatsNeeded);
   return { count, step, computeMs, seq, byteLength: buffer.byteLength, data };
+}
+
+export function parseSurfaceFrame(buffer: ArrayBuffer): SurfaceFrame | null {
+  if (buffer.byteLength < HEADER_SIZE) return null;
+  const view = new DataView(buffer);
+  if (view.getUint32(0, true) !== FRAME_MAGIC) return null;
+  if (view.getUint16(6, true) !== FRAME_TYPE_SURFACE_U8) return null;
+  const count = view.getUint32(8, true);
+  const step = view.getUint32(16, true);
+  const modeId = view.getUint32(20, true);
+  const minVal = view.getFloat32(24, true);
+  const maxVal = view.getFloat32(28, true);
+  const computeMs = view.getFloat32(32, true);
+  const seq = view.getUint32(36, true);
+  if (buffer.byteLength < HEADER_SIZE + count) return null;
+  const data = new Uint8Array(buffer, HEADER_SIZE, count);
+  return {
+    count,
+    modeId,
+    minVal,
+    maxVal,
+    step,
+    computeMs,
+    seq,
+    byteLength: buffer.byteLength,
+    data,
+  };
 }
 
 export function parseBinaryFrame(buffer: ArrayBuffer): BinaryFrame | null {
@@ -165,6 +195,11 @@ export class SimWebSocketClient {
           if (fType === FRAME_TYPE_PARTICLES_F32) {
             const pFrame = parseParticlesFrame(event.data);
             if (pFrame) this.callbacks.onParticlesFrame?.(pFrame);
+            return;
+          }
+          if (fType === FRAME_TYPE_SURFACE_U8) {
+            const sFrame = parseSurfaceFrame(event.data);
+            if (sFrame) this.callbacks.onSurfaceFrame?.(sFrame);
             return;
           }
         }

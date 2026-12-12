@@ -23,8 +23,17 @@ import numpy as np
 from app.export_vtk import build_vtk_image_data_vti
 from app.geometry.shapes_2d import PresetConfig, parse_naca4_code
 from app.geometry.shapes_3d import Preset3DConfig
-from app.geometry.voxelizer_3d import extract_obstacle_surface_mesh, voxelize_mesh_bytes
-from app.protocol import encode_field_u8, encode_obstacle_u8, encode_particles_f32
+from app.geometry.voxelizer_3d import (
+    build_preset_display_mesh_3d,
+    extract_obstacle_surface_mesh,
+    voxelize_mesh_bytes,
+)
+from app.protocol import (
+    encode_field_u8,
+    encode_obstacle_u8,
+    encode_particles_f32,
+    encode_surface_u8,
+)
 from app.runtime import RuntimeInfo, get_runtime_info, init_taichi
 from app.solvers import (
     BaseSolver,
@@ -106,7 +115,13 @@ def estimate_strouhal(
 class SimulationSession:
     """Per-connection simulation controller with sandbox & SI engineering modes."""
 
-    def __init__(self, solver: BaseSolver, runtime: RuntimeInfo) -> None:
+    def __init__(
+        self,
+        solver: BaseSolver,
+        runtime: RuntimeInfo,
+        *,
+        lock: asyncio.Lock | None = None,
+    ) -> None:
         self.solver = solver
         self.runtime = runtime
         self.active_field: str = solver.supported_fields[0].name
@@ -114,7 +129,7 @@ class SimulationSession:
         self.target_fps: int = 60
         self.substeps: int = solver.default_substeps
         self.seq: int = 0
-        self.lock = asyncio.Lock()
+        self.lock = lock if lock is not None else asyncio.Lock()
         self.needs_obstacle_sync: bool = True
         self.needs_single_frame: bool = True
         self.needs_telemetry_push: bool = True
@@ -131,9 +146,43 @@ class SimulationSession:
         self.custom_mesh_name: str | None = None
         self.mesh_version: int = 1
         self.stream_particles_3d: bool = True
+        self.surface_mode: str = "cp"  # "cp" | "speed" | "solid"
+        self.display_mesh_pos: np.ndarray | None = None
+        self.display_mesh_norm: np.ndarray | None = None
+        self._last_metrics_step: int = -1
+        self._last_surface_step: int = -1
+        self._last_surface_mode: str = ""
         self.unit_mapping: UnitMapping = self._recompute_units()
         self.history: deque[dict[str, Any]] = deque(maxlen=360)
         self.last_metrics: dict[str, Any] = {}
+        if isinstance(self.solver, (Lbm3DSolver, StableFluids3DSolver)):
+            self.sync_display_mesh_to_3d_solver()
+
+    def sync_display_mesh_to_3d_solver(
+        self,
+        *,
+        custom_pos: np.ndarray | None = None,
+        custom_norm: np.ndarray | None = None,
+    ) -> None:
+        """Build or attach smooth CAD/STL display mesh and upload vertices to GPU for surface Cp."""
+        if not isinstance(self.solver, (Lbm3DSolver, StableFluids3DSolver)):
+            self.display_mesh_pos = None
+            self.display_mesh_norm = None
+            return
+        if custom_pos is not None and custom_norm is not None:
+            pos, norm = custom_pos, custom_norm
+        else:
+            cfg3 = self.solver.get_preset_3d_config()
+            pos, norm = build_preset_display_mesh_3d(
+                self.solver.width,
+                self.solver.height,
+                self.solver.depth,
+                cfg3,
+            )
+        self.display_mesh_pos = pos
+        self.display_mesh_norm = norm
+        self.solver.set_display_mesh(pos, norm)
+        self._last_surface_step = -1
 
     def apply_custom_mesh_to_3d_solver(self, *, reset_flow: bool = True) -> dict[str, Any]:
         """Re-voxelize cached uploaded STL/OBJ mesh into the active 3D solver."""
@@ -169,6 +218,10 @@ class SimulationSession:
             char_length=geom.char_length,
             ref_area=geom.ref_area,
             reset_flow=reset_flow,
+        )
+        self.sync_display_mesh_to_3d_solver(
+            custom_pos=geom.display_positions,
+            custom_norm=geom.display_normals,
         )
         self.history.clear()
         self.mesh_version += 1
@@ -296,16 +349,17 @@ class SimulationSession:
         if target_is_3d:
             nx, ny, nz = self.last_grid_3d
             new_solver = create_solver(new_name, width=nx, height=ny, depth=nz)
+            self.solver = new_solver
             if isinstance(new_solver, (Lbm3DSolver, StableFluids3DSolver)):
                 if (
                     self.last_preset_3d.preset == "custom_mesh"
                     and self.custom_mesh_bytes is not None
                     and self.custom_mesh_name is not None
                 ):
-                    self.solver = new_solver
                     self.apply_custom_mesh_to_3d_solver(reset_flow=True)
                 else:
                     new_solver.apply_preset_3d(self.last_preset_3d, reset_flow=True)
+                    self.sync_display_mesh_to_3d_solver()
                 if old_dim == 3:
                     new_solver.set_params(
                         {"slice_axis": old_slice_axis, "slice_pos": old_slice_pos}
@@ -315,6 +369,8 @@ class SimulationSession:
         else:
             w2, h2 = self.last_grid_2d
             new_solver = create_solver(new_name, width=w2, height=h2)
+            self.display_mesh_pos = None
+            self.display_mesh_norm = None
             if isinstance(new_solver, (Lbm2DSolver, StableFluids2DSolver, Panel2DSolver)):
                 new_solver.apply_preset(self.last_preset_2d, reset_flow=True)
             if (
@@ -329,6 +385,8 @@ class SimulationSession:
         self.solver = new_solver
         self.substeps = new_solver.default_substeps
         self.history.clear()
+        self._last_metrics_step = -1
+        self._last_surface_step = -1
 
         if self.mode == "engineering":
             self.apply_engineering_to_solver(reset_flow=True)
@@ -362,6 +420,8 @@ class SimulationSession:
             "engineering": self.build_engineering_payload(),
             "custom_mesh_name": self.custom_mesh_name,
             "mesh_version": self.mesh_version,
+            "surface_mode": self.surface_mode,
+            "stream_particles": self.stream_particles_3d,
         }
 
     def build_hello(self) -> dict[str, Any]:
@@ -517,12 +577,13 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         runtime = init_taichi()
         app.state.runtime = runtime
         app.state.default_solver = create_solver(default_solver_name, width=384, height=192)
+        app.state.gpu_lock = asyncio.Lock()
         app.state.active_session = None
         yield
 
     app = FastAPI(
         title="AeroLab Simulation Server",
-        version="0.6.0",
+        version="0.6.1",
         lifespan=lifespan,
     )
 
@@ -533,6 +594,8 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             "http://127.0.0.1:5173",
             "http://localhost:8000",
             "http://127.0.0.1:8000",
+            "http://localhost:8090",
+            "http://127.0.0.1:8090",
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -559,6 +622,13 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             "solver": solver.get_info() if solver else None,
         }
 
+    def _get_gpu_lock() -> asyncio.Lock:
+        lock: asyncio.Lock | None = getattr(app.state, "gpu_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            app.state.gpu_lock = lock
+        return lock
+
     def _get_export_session() -> SimulationSession:
         active: SimulationSession | None = getattr(app.state, "active_session", None)
         if active is not None:
@@ -567,7 +637,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         solver: BaseSolver = getattr(app.state, "default_solver", None) or create_solver(
             default_solver_name, width=384, height=192
         )
-        sess = SimulationSession(solver=solver, runtime=runtime)
+        sess = SimulationSession(solver=solver, runtime=runtime, lock=_get_gpu_lock())
         sess.record_telemetry_snapshot()
         return sess
 
@@ -694,6 +764,41 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             }
         )
 
+    @app.get("/api/3d/streamlines-bin")
+    async def get_3d_streamlines_bin(
+        rows: int = 5,
+        cols: int = 5,
+        steps: int = 96,
+    ) -> Response:
+        """Compact little-endian binary 3D streamlines: [u32 nx,ny,nz,n][u32 len_i][f32 x,y,z,spd]."""
+        sess = _get_export_session()
+        async with sess.lock:
+            if not isinstance(sess.solver, (Lbm3DSolver, StableFluids3DSolver)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "Active solver is 2D; switch to a 3D solver first."},
+                )
+            lines = sess.solver.get_streamlines(n_rows=rows, n_cols=cols, max_steps=steps)
+            nx, ny, nz = sess.solver.width, sess.solver.height, sess.solver.depth
+            step_num = sess.solver.step_count
+
+        header = struct.pack("<IIII", nx, ny, nz, len(lines))
+        lengths = np.array([len(line) for line in lines], dtype="<u4").tobytes()
+        chunks = [header, lengths]
+        for line in lines:
+            if len(line) > 0:
+                chunks.append(np.ascontiguousarray(line, dtype="<f4").tobytes())
+        return Response(
+            content=b"".join(chunks),
+            media_type="application/octet-stream",
+            headers={
+                "X-Grid-Shape": f"{nx},{ny},{nz}",
+                "X-Line-Count": str(len(lines)),
+                "X-Step": str(step_num),
+                "Cache-Control": "no-store",
+            },
+        )
+
     @app.get("/api/3d/volume")
     async def get_3d_volume(field: str = "speed") -> Response:
         sess = _get_export_session()
@@ -716,8 +821,8 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         )
 
     @app.get("/api/3d/obstacle-mesh")
-    async def get_3d_obstacle_mesh() -> Response:
-        """Return exposed-face triangle mesh (positions + normals, float32) for Three.js."""
+    async def get_3d_obstacle_mesh(voxel: bool = False) -> Response:
+        """Return smooth CAD/STL triangle mesh (or voxel fallback when ``voxel=true``) for Three.js."""
         sess = _get_export_session()
         async with sess.lock:
             if not isinstance(sess.solver, (Lbm3DSolver, StableFluids3DSolver)):
@@ -725,9 +830,23 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     status_code=400,
                     content={"error": "Active solver is 2D; switch to a 3D solver first."},
                 )
-            vol = sess.solver.get_obstacle_volume()
-            positions, normals = extract_obstacle_surface_mesh(vol)
-            nx, ny, nz = vol.shape
+            nx, ny, nz = sess.solver.width, sess.solver.height, sess.solver.depth
+            if voxel:
+                vol = sess.solver.get_obstacle_volume()
+                positions, normals = extract_obstacle_surface_mesh(vol)
+            else:
+                if sess.display_mesh_pos is None or sess.display_mesh_norm is None:
+                    sess.sync_display_mesh_to_3d_solver()
+                positions = (
+                    sess.display_mesh_pos
+                    if sess.display_mesh_pos is not None
+                    else np.zeros((0, 3), dtype="<f4")
+                )
+                normals = (
+                    sess.display_mesh_norm
+                    if sess.display_mesh_norm is not None
+                    else np.zeros((0, 3), dtype="<f4")
+                )
             n_verts = int(positions.shape[0])
             payload = struct.pack("<I", n_verts) + positions.tobytes() + normals.tobytes()
             mesh_ver = sess.mesh_version
@@ -738,6 +857,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                 "X-Grid-Shape": f"{nx},{ny},{nz}",
                 "X-Vertex-Count": str(n_verts),
                 "X-Mesh-Version": str(mesh_ver),
+                "X-Mesh-Mode": "voxel" if voxel else "smooth",
                 "Cache-Control": "no-store",
             },
         )
@@ -822,7 +942,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         solver: BaseSolver = getattr(app.state, "default_solver", None) or create_solver(
             default_solver_name, width=384, height=192
         )
-        session = SimulationSession(solver=solver, runtime=runtime)
+        session = SimulationSession(solver=solver, runtime=runtime, lock=_get_gpu_lock())
         app.state.active_session = session
 
         await websocket.send_json(session.build_hello())
@@ -858,20 +978,41 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             await websocket.send_bytes(payload)
             total_bytes = len(payload)
 
-            if (
-                isinstance(session.solver, (Lbm3DSolver, StableFluids3DSolver))
-                and session.stream_particles_3d
-            ):
-                pts = session.solver.get_particles()
-                session.seq += 1
-                p_frame = encode_particles_f32(
-                    pts,
-                    step=session.solver.step_count,
-                    compute_ms=compute_ms,
-                    seq=session.seq,
-                )
-                await websocket.send_bytes(p_frame)
-                total_bytes += len(p_frame)
+            if isinstance(session.solver, (Lbm3DSolver, StableFluids3DSolver)):
+                if session.stream_particles_3d:
+                    pts = session.solver.get_particles()
+                    session.seq += 1
+                    p_frame = encode_particles_f32(
+                        pts,
+                        step=session.solver.step_count,
+                        compute_ms=compute_ms,
+                        seq=session.seq,
+                    )
+                    await websocket.send_bytes(p_frame)
+                    total_bytes += len(p_frame)
+
+                if session.surface_mode != "solid" and (
+                    session.solver.step_count != session._last_surface_step
+                    or session.surface_mode != session._last_surface_mode
+                ):
+                    surf = session.solver.get_surface_scalar_u8(session.surface_mode)
+                    if surf is not None:
+                        data_u8, s_min, s_max = surf
+                        mode_id = 1 if session.surface_mode == "speed" else 0
+                        session.seq += 1
+                        s_frame = encode_surface_u8(
+                            data_u8,
+                            step=session.solver.step_count,
+                            mode_id=mode_id,
+                            min_val=s_min,
+                            max_val=s_max,
+                            compute_ms=compute_ms,
+                            seq=session.seq,
+                        )
+                        await websocket.send_bytes(s_frame)
+                        total_bytes += len(s_frame)
+                        session._last_surface_step = session.solver.step_count
+                        session._last_surface_mode = session.surface_mode
             return total_bytes, encode_ms
 
         async def send_telemetry_now(
@@ -881,6 +1022,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
             frame_bytes: int,
         ) -> None:
             enriched, point = session.record_telemetry_snapshot()
+            session._last_metrics_step = session.solver.step_count
             await websocket.send_json(
                 {
                     "type": "telemetry",
@@ -906,6 +1048,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     "history_point": point,
                     "mesh_version": session.mesh_version,
                     "custom_mesh_name": session.custom_mesh_name,
+                    "surface_mode": session.surface_mode,
                 }
             )
             session.needs_telemetry_push = False
@@ -988,6 +1131,14 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             session.target_fps = max(10, min(120, int(params["target_fps"])))
                         if "substeps" in params:
                             session.substeps = max(1, min(32, int(params["substeps"])))
+                        if "stream_particles" in params:
+                            session.stream_particles_3d = bool(params["stream_particles"])
+                        if "surface_mode" in params:
+                            sm = str(params["surface_mode"])
+                            if sm in ("cp", "speed", "solid"):
+                                session.surface_mode = sm
+                                session._last_surface_step = -1
+                                session.needs_single_frame = True
                         old_params = session.solver.get_params()
                         old_radius = old_params.get("radius_ratio")
                         old_slice = (old_params.get("slice_axis"), old_params.get("slice_index"))
@@ -1082,6 +1233,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                 session.apply_custom_mesh_to_3d_solver(reset_flow=reset_flow)
                             else:
                                 session.solver.apply_preset_3d(cfg3, reset_flow=reset_flow)
+                                session.sync_display_mesh_to_3d_solver()
                                 session.history.clear()
                                 session.mesh_version += 1
                                 if session.mode == "engineering":
@@ -1132,6 +1284,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                             ):
                                 session.apply_custom_mesh_to_3d_solver(reset_flow=True)
                             else:
+                                session.sync_display_mesh_to_3d_solver()
                                 session.mesh_version += 1
                         else:
                             session.solver.resize(width, height)
@@ -1150,6 +1303,8 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     elif msg_type == "reset":
                         session.solver.reset()
                         session.history.clear()
+                        session._last_metrics_step = -1
+                        session._last_surface_step = -1
                         session.needs_obstacle_sync = True
                         session.needs_single_frame = True
                         session.needs_telemetry_push = True
@@ -1233,9 +1388,15 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                     )
                     avg_encode = last_encode_ms if is_steady else (encode_ms_acc / denom)
                     async with session.lock:
-                        await send_telemetry_now(
-                            server_fps, avg_compute, avg_encode, last_frame_bytes
+                        should_push = (
+                            not (session.paused or is_steady)
+                            or session.solver.step_count != session._last_metrics_step
+                            or session.needs_telemetry_push
                         )
+                        if should_push:
+                            await send_telemetry_now(
+                                server_fps, avg_compute, avg_encode, last_frame_bytes
+                            )
                     last_telemetry_ts = now
                     frames_in_window = 0
                     compute_ms_acc = 0.0
@@ -1269,6 +1430,8 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
         except WebSocketDisconnect:
             pass
         finally:
+            if getattr(app.state, "active_session", None) is session:
+                app.state.active_session = None
             for task in (recv_task, stream_task):
                 if not task.done():
                     task.cancel()

@@ -13,6 +13,8 @@ import type {
   SessionState,
   SolverCatalogItem,
   SolverInfo,
+  SurfaceFrame,
+  SurfaceMode,
   TelemetryMessage,
   ToolMode,
 } from "./api/types";
@@ -122,12 +124,14 @@ export function App() {
   const [toolMode, setToolMode] = useState<ToolMode>("probe");
   const [brushRadius, setBrushRadius] = useState<number>(6);
 
-  // Stage 6: Three.js 3D viewport & STL/OBJ import state
+  // Stage 6 / Sprint A: Three.js 3D viewport, surface Cp, & STL/OBJ import state
   const [view3DMode, setView3DMode] = useState<"3d" | "slice2d">("3d");
   const [showSlice3D, setShowSlice3D] = useState<boolean>(true);
   const [sliceOpacity3D, setSliceOpacity3D] = useState<number>(0.78);
   const [showParticles3D, setShowParticles3D] = useState<boolean>(true);
   const [showStreamlines3D, setShowStreamlines3D] = useState<boolean>(false);
+  const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>("cp");
+  const [hasCustomBrush, setHasCustomBrush] = useState<boolean>(false);
   const [meshVersion, setMeshVersion] = useState<number>(1);
   const [customMeshName, setCustomMeshName] = useState<string | null>(null);
   const [meshUploading, setMeshUploading] = useState<boolean>(false);
@@ -141,9 +145,12 @@ export function App() {
   const latestFieldRef = useRef<BinaryFrame | null>(null);
   const latestObstacleRef = useRef<BinaryFrame | null>(null);
   const latestParticlesRef = useRef<ParticlesFrame | null>(null);
+  const latestSurfaceRef = useRef<SurfaceFrame | null>(null);
   const canvasExportRef = useRef<HTMLCanvasElement | null>(null);
+  const captureTriggerRef = useRef<(() => void) | null>(null);
   const paintTriggerRef = useRef<(() => void) | null>(null);
   const particlesTriggerRef = useRef<(() => void) | null>(null);
+  const surfaceTriggerRef = useRef<(() => void) | null>(null);
   const clientRef = useRef<SimWebSocketClient | null>(null);
   const lastSolverNameRef = useRef<string>("");
 
@@ -184,6 +191,9 @@ export function App() {
         if (hello.state.custom_mesh_name !== undefined) {
           setCustomMeshName(hello.state.custom_mesh_name);
         }
+        if (hello.state.surface_mode !== undefined) {
+          setSurfaceMode(hello.state.surface_mode);
+        }
         if (hello.history) {
           setHistory(hello.history);
         }
@@ -209,6 +219,7 @@ export function App() {
         if (state.engineering) setEngineering(state.engineering);
         if (state.mesh_version !== undefined) setMeshVersion(state.mesh_version);
         if (state.custom_mesh_name !== undefined) setCustomMeshName(state.custom_mesh_name);
+        if (state.surface_mode !== undefined) setSurfaceMode(state.surface_mode);
         if (historyCleared) setHistory([]);
       },
       onHistoryCleared: () => {
@@ -242,6 +253,11 @@ export function App() {
       onParticlesFrame: (frame) => {
         latestParticlesRef.current = frame;
         particlesTriggerRef.current?.();
+        statsWindowRef.current.bytes += frame.byteLength;
+      },
+      onSurfaceFrame: (frame) => {
+        latestSurfaceRef.current = frame;
+        surfaceTriggerRef.current?.();
         statsWindowRef.current.bytes += frame.byteLength;
       },
       onTelemetry: (tel) => {
@@ -283,6 +299,20 @@ export function App() {
     };
   }, []);
 
+  // Gate 3D particle WebSocket streaming on backend when particles or 3D viewport are hidden
+  useEffect(() => {
+    if (solver?.dimension === 3) {
+      clientRef.current?.setParams({
+        stream_particles: showParticles3D && view3DMode === "3d",
+      });
+    }
+  }, [solver?.dimension, showParticles3D, view3DMode]);
+
+  const handleChangeSurfaceMode = useCallback((nextMode: SurfaceMode) => {
+    setSurfaceMode(nextMode);
+    clientRef.current?.setParams({ surface_mode: nextMode });
+  }, []);
+
   const activeFieldSpec = useMemo(
     () => solver?.fields.find((f) => f.name === sessionState.active_field),
     [solver, sessionState.active_field],
@@ -296,6 +326,7 @@ export function App() {
 
   const handleUpdateEngineering = useCallback(
     (cfg: Partial<EngineeringConfig>, applyBenchmark = false) => {
+      if (applyBenchmark) setHasCustomBrush(false);
       setHistory([]);
       clientRef.current?.setEngineering(cfg, applyBenchmark);
     },
@@ -331,6 +362,10 @@ export function App() {
     setRenderFps(0);
     setBandwidthMBps(0);
     setHistory([]);
+    latestSurfaceRef.current = null;
+    if (solverName === "lbm_3d" || solverName === "stable_3d" || solverName === "panel_2d") {
+      setHasCustomBrush(false);
+    }
     clientRef.current?.setSolver(solverName);
   }, []);
 
@@ -357,6 +392,7 @@ export function App() {
         ...(payload.size_ratio !== undefined ? { size_ratio: payload.size_ratio } : {}),
       },
     }));
+    setHasCustomBrush(false);
     setHistory([]);
     clientRef.current?.setPreset(payload);
   }, []);
@@ -431,6 +467,7 @@ export function App() {
         paintLocalCapsule(obs.payload, obs.width, obs.height, x0, y0, x1, y1, radius, erase);
         paintTriggerRef.current?.();
       }
+      setHasCustomBrush(true);
       clientRef.current?.brush(x0, y0, x1, y1, radius, erase);
     },
     [],
@@ -442,6 +479,7 @@ export function App() {
       obs.payload.fill(0);
       paintTriggerRef.current?.();
     }
+    setHasCustomBrush(false);
     setHistory([]);
     clientRef.current?.clearObstacles();
   }, []);
@@ -449,6 +487,7 @@ export function App() {
   const handleExportPng = useCallback(() => {
     const srcCanvas = canvasExportRef.current;
     if (!srcCanvas) return;
+    captureTriggerRef.current?.();
     const dataUrl = srcCanvas.toDataURL("image/png");
     const link = document.createElement("a");
     const step = telemetry?.step ?? 0;
@@ -459,6 +498,7 @@ export function App() {
 
   const handleResize = useCallback(
     (width: number, height: number, depth?: number) => {
+      setHasCustomBrush(false);
       setHistory([]);
       clientRef.current?.resize(width, height, depth);
     },
@@ -532,9 +572,12 @@ export function App() {
               latestFieldRef={latestFieldRef}
               latestObstacleRef={latestObstacleRef}
               latestParticlesRef={latestParticlesRef}
+              latestSurfaceRef={latestSurfaceRef}
               canvasExportRef={canvasExportRef}
+              captureTriggerRef={captureTriggerRef}
               paintTriggerRef={paintTriggerRef}
               particlesTriggerRef={particlesTriggerRef}
+              surfaceTriggerRef={surfaceTriggerRef}
               theme={theme}
               mode={mode}
               unitMapping={engineering?.mapping}
@@ -561,6 +604,7 @@ export function App() {
               showSlice={showSlice3D}
               sliceOpacity={sliceOpacity3D}
               showObstacle3D={showObstacle}
+              surfaceMode={surfaceMode}
               showParticles={showParticles3D}
               showStreamlines={showStreamlines3D}
               onSwitchTo2DSlice={() => setView3DMode("slice2d")}
@@ -580,6 +624,13 @@ export function App() {
                   : telemetry?.metrics?.slice_index
               }
               grid3d={solver?.grid_3d}
+              preset={sessionState.params.preset ?? "cylinder"}
+              nacaCode={String(sessionState.params.naca_code ?? "2412")}
+              aoaDeg={Number(sessionState.params.aoa_deg ?? 0)}
+              sizeRatio={Number(sessionState.params.size_ratio ?? 0.22)}
+              centerXRatio={Number(sessionState.params.center_x_ratio ?? 0.28)}
+              centerYRatio={Number(sessionState.params.center_y_ratio ?? 0.5)}
+              hasCustomBrush={hasCustomBrush}
               mode={mode}
               unitMapping={engineering?.mapping}
               colormapId={colormapId}
@@ -624,6 +675,7 @@ export function App() {
           sliceOpacity3D={sliceOpacity3D}
           showParticles3D={showParticles3D}
           showStreamlines3D={showStreamlines3D}
+          surfaceMode={surfaceMode}
           customMeshName={customMeshName}
           meshUploading={meshUploading}
           meshUploadError={meshUploadError}
@@ -642,6 +694,7 @@ export function App() {
           onChangeSliceOpacity3D={setSliceOpacity3D}
           onToggleParticles3D={setShowParticles3D}
           onToggleStreamlines3D={setShowStreamlines3D}
+          onChangeSurfaceMode={handleChangeSurfaceMode}
         />
       </main>
 

@@ -13,6 +13,7 @@ import type {
   SliceAxis,
   SolverCatalogItem,
   SolverInfo,
+  SurfaceMode,
   TelemetryMessage,
 } from "../api/types";
 import type {
@@ -55,6 +56,12 @@ const SLICE_AXES: Array<{ id: SliceAxis; label: string }> = [
   { id: "yz", label: "YZ (спереди)" },
 ];
 
+const SURFACE_MODES: Array<{ id: SurfaceMode; label: string }> = [
+  { id: "cp", label: "Давление Cp" },
+  { id: "speed", label: "Скорость" },
+  { id: "solid", label: "CAD" },
+];
+
 const GEOMETRY_PRESETS: Array<{ id: PresetId; label: string }> = [
   { id: "cylinder", label: "Цилиндр" },
   { id: "naca", label: "NACA" },
@@ -90,6 +97,7 @@ interface ControlPanelProps {
   sliceOpacity3D?: number;
   showParticles3D?: boolean;
   showStreamlines3D?: boolean;
+  surfaceMode?: SurfaceMode;
   customMeshName?: string | null;
   meshUploading?: boolean;
   meshUploadError?: string | null;
@@ -111,6 +119,7 @@ interface ControlPanelProps {
   onChangeSliceOpacity3D?: (val: number) => void;
   onToggleParticles3D?: (val: boolean) => void;
   onToggleStreamlines3D?: (val: boolean) => void;
+  onChangeSurfaceMode?: (mode: SurfaceMode) => void;
 }
 
 function SectionHeading({ title, note }: { title: string; note?: string }) {
@@ -149,6 +158,7 @@ export function ControlPanel({
   sliceOpacity3D = 0.78,
   showParticles3D = true,
   showStreamlines3D = false,
+  surfaceMode = "cp",
   customMeshName = null,
   meshUploading = false,
   meshUploadError = null,
@@ -167,6 +177,7 @@ export function ControlPanel({
   onChangeSliceOpacity3D,
   onToggleParticles3D,
   onToggleStreamlines3D,
+  onChangeSurfaceMode,
 }: ControlPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { params } = sessionState;
@@ -232,6 +243,34 @@ export function ControlPanel({
 
   const [customNaca, setCustomNaca] = useState<string>("");
 
+  // Smooth local state + 75ms debounce for 3D geometry sliders (prevents voxelization spam)
+  const [slider3D, setSlider3D] = useState({
+    pitch: pitchDeg,
+    yaw: yawDeg,
+    roll: rollDeg,
+    size: sizeRatio,
+    span: spanRatio,
+  });
+  const debounce3DRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setSlider3D({
+      pitch: pitchDeg,
+      yaw: yawDeg,
+      roll: rollDeg,
+      size: sizeRatio,
+      span: spanRatio,
+    });
+  }, [pitchDeg, yawDeg, rollDeg, sizeRatio, spanRatio]);
+
+  useEffect(() => {
+    return () => {
+      if (debounce3DRef.current !== null) {
+        window.clearTimeout(debounce3DRef.current);
+      }
+    };
+  }, []);
+
   // Local editable SI form fields synced from server engineering config
   const engCfg = engineering?.config;
   const engMap = engineering?.mapping;
@@ -281,17 +320,32 @@ export function ControlPanel({
     });
   };
 
-  const applyPreset3DPatch = (patch: Partial<Preset3DUpdatePayload>) => {
-    onSelectPreset3D({
+  const applyPreset3DPatch = (
+    patch: Partial<Preset3DUpdatePayload>,
+    debounceMs = 0,
+  ) => {
+    if (debounce3DRef.current !== null) {
+      window.clearTimeout(debounce3DRef.current);
+      debounce3DRef.current = null;
+    }
+    const payload: Preset3DUpdatePayload = {
       preset_3d: patch.preset_3d ?? activePreset3D,
       naca_code: patch.naca_code ?? nacaCode,
-      pitch_deg: patch.pitch_deg ?? pitchDeg,
-      yaw_deg: patch.yaw_deg ?? yawDeg,
-      roll_deg: patch.roll_deg ?? rollDeg,
-      size_ratio: patch.size_ratio ?? sizeRatio,
-      span_ratio: patch.span_ratio ?? spanRatio,
+      pitch_deg: patch.pitch_deg ?? slider3D.pitch,
+      yaw_deg: patch.yaw_deg ?? slider3D.yaw,
+      roll_deg: patch.roll_deg ?? slider3D.roll,
+      size_ratio: patch.size_ratio ?? slider3D.size,
+      span_ratio: patch.span_ratio ?? slider3D.span,
       reset_flow: patch.reset_flow ?? true,
-    });
+    };
+    if (debounceMs > 0) {
+      debounce3DRef.current = window.setTimeout(() => {
+        debounce3DRef.current = null;
+        onSelectPreset3D(payload);
+      }, debounceMs);
+    } else {
+      onSelectPreset3D(payload);
+    }
   };
 
   const metrics = telemetry?.metrics;
@@ -579,6 +633,56 @@ export function ControlPanel({
               <span>Линии тока</span>
             </label>
           </div>
+
+          {/* 3D Surface Coloring Mode (Surface Cp + Isobars / Near-Wall Speed / Matte CAD) */}
+          {showObstacle && (
+            <div
+              className="mt-2 border-t pt-2"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="mb-1 flex items-baseline justify-between">
+                <span
+                  className="text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Окраска 3D-тела
+                </span>
+                <span
+                  className="font-mono-tabular text-[10px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {surfaceMode === "cp"
+                    ? "RdBu + изобары"
+                    : surfaceMode === "speed"
+                      ? "Turbo |u|/U∞"
+                      : "Матовый CAD"}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {SURFACE_MODES.map((sm) => {
+                  const active = surfaceMode === sm.id;
+                  return (
+                    <button
+                      key={sm.id}
+                      type="button"
+                      onClick={() => onChangeSurfaceMode?.(sm.id)}
+                      className="rounded-[3px] border px-1.5 py-1 text-[10.5px] transition-colors"
+                      style={{
+                        backgroundColor: active
+                          ? "var(--bg-control-active)"
+                          : "var(--bg-control)",
+                        borderColor: active ? "var(--accent)" : "var(--border)",
+                        color: "var(--text-primary)",
+                        fontWeight: active ? 600 : 400,
+                      }}
+                    >
+                      {sm.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {showSlice3D && (
             <label className="mt-1.5 flex flex-col gap-0.5 text-[11.5px]">
@@ -944,7 +1048,7 @@ export function ControlPanel({
                       className="font-mono-tabular font-medium"
                       style={{ color: "var(--text-primary)" }}
                     >
-                      {(spanRatio * 100).toFixed(0)}%
+                      {(slider3D.span * 100).toFixed(0)}%
                     </span>
                   </div>
                   <input
@@ -953,10 +1057,12 @@ export function ControlPanel({
                     min={0.30}
                     max={0.82}
                     step={0.02}
-                    value={spanRatio}
-                    onChange={(e) =>
-                      applyPreset3DPatch({ span_ratio: parseFloat(e.target.value) })
-                    }
+                    value={slider3D.span}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setSlider3D((prev) => ({ ...prev, span: val }));
+                      applyPreset3DPatch({ span_ratio: val }, 75);
+                    }}
                   />
                 </label>
               </>
@@ -973,7 +1079,9 @@ export function ControlPanel({
                       className="font-mono-tabular font-medium"
                       style={{ color: "var(--text-primary)" }}
                     >
-                      {pitchDeg > 0 ? `+${pitchDeg.toFixed(1)}°` : `${pitchDeg.toFixed(1)}°`}
+                      {slider3D.pitch > 0
+                        ? `+${slider3D.pitch.toFixed(1)}°`
+                        : `${slider3D.pitch.toFixed(1)}°`}
                     </span>
                   </div>
                   <input
@@ -982,10 +1090,12 @@ export function ControlPanel({
                     min={-20}
                     max={25}
                     step={1}
-                    value={pitchDeg}
-                    onChange={(e) =>
-                      applyPreset3DPatch({ pitch_deg: parseFloat(e.target.value) })
-                    }
+                    value={slider3D.pitch}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setSlider3D((prev) => ({ ...prev, pitch: val }));
+                      applyPreset3DPatch({ pitch_deg: val }, 75);
+                    }}
                   />
                 </label>
                 <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
@@ -997,7 +1107,9 @@ export function ControlPanel({
                       className="font-mono-tabular font-medium"
                       style={{ color: "var(--text-primary)" }}
                     >
-                      {yawDeg > 0 ? `+${yawDeg.toFixed(1)}°` : `${yawDeg.toFixed(1)}°`}
+                      {slider3D.yaw > 0
+                        ? `+${slider3D.yaw.toFixed(1)}°`
+                        : `${slider3D.yaw.toFixed(1)}°`}
                     </span>
                   </div>
                   <input
@@ -1006,10 +1118,12 @@ export function ControlPanel({
                     min={-25}
                     max={25}
                     step={1}
-                    value={yawDeg}
-                    onChange={(e) =>
-                      applyPreset3DPatch({ yaw_deg: parseFloat(e.target.value) })
-                    }
+                    value={slider3D.yaw}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setSlider3D((prev) => ({ ...prev, yaw: val }));
+                      applyPreset3DPatch({ yaw_deg: val }, 75);
+                    }}
                   />
                 </label>
                 <label className="mt-1.5 flex flex-col gap-0.5 text-[12px]">
@@ -1021,7 +1135,9 @@ export function ControlPanel({
                       className="font-mono-tabular font-medium"
                       style={{ color: "var(--text-primary)" }}
                     >
-                      {rollDeg > 0 ? `+${rollDeg.toFixed(1)}°` : `${rollDeg.toFixed(1)}°`}
+                      {slider3D.roll > 0
+                        ? `+${slider3D.roll.toFixed(1)}°`
+                        : `${slider3D.roll.toFixed(1)}°`}
                     </span>
                   </div>
                   <input
@@ -1030,10 +1146,12 @@ export function ControlPanel({
                     min={-45}
                     max={45}
                     step={1}
-                    value={rollDeg}
-                    onChange={(e) =>
-                      applyPreset3DPatch({ roll_deg: parseFloat(e.target.value) })
-                    }
+                    value={slider3D.roll}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setSlider3D((prev) => ({ ...prev, roll: val }));
+                      applyPreset3DPatch({ roll_deg: val }, 75);
+                    }}
                   />
                 </label>
               </>
@@ -1049,7 +1167,7 @@ export function ControlPanel({
                     className="font-mono-tabular font-medium"
                     style={{ color: "var(--text-primary)" }}
                   >
-                    {(sizeRatio * 100).toFixed(0)}%
+                    {(slider3D.size * 100).toFixed(0)}%
                   </span>
                 </div>
                 <input
@@ -1058,10 +1176,12 @@ export function ControlPanel({
                   min={0.18}
                   max={0.48}
                   step={0.02}
-                  value={sizeRatio}
-                  onChange={(e) =>
-                    applyPreset3DPatch({ size_ratio: parseFloat(e.target.value) })
-                  }
+                  value={slider3D.size}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    setSlider3D((prev) => ({ ...prev, size: val }));
+                    applyPreset3DPatch({ size_ratio: val }, 75);
+                  }}
                 />
               </label>
             )}

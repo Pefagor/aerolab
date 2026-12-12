@@ -28,9 +28,11 @@ from app.solvers.field_3d_ops import (
     SLICE_AXIS_TO_ID,
     advect_particles_3d_kernel,
     compute_streamlines_3d_kernel,
+    compute_upstream_p_ref_kernel,
     extract_slice_3d_kernel,
     extract_volume_3d_kernel,
     init_particles_3d_kernel,
+    sample_surface_scalar_3d_kernel,
 )
 
 # Standard D3Q19 discrete velocities (19 directions)
@@ -120,10 +122,24 @@ def _init_lbm_3d_kernel(
                 f0[q, i, j, k] = eq
                 f1[q, i, j, k] = eq
         else:
+            # Subtle zero-net-momentum 3D wake seed far downstream breaks symmetry lock at high Re
+            uy0 = 0.0
+            uz0 = 0.0
+            x_frac = (ti.cast(i, ti.f32) + 0.5) / ti.cast(nx, ti.f32)
+            if 0.44 <= x_frac <= 0.66:
+                y_frac = (ti.cast(j, ti.f32) + 0.5) / ti.cast(ny, ti.f32)
+                z_frac = (ti.cast(k, ti.f32) + 0.5) / ti.cast(nz, ti.f32)
+                env = ti.sin((x_frac - 0.44) / 0.22 * 3.14159265)
+                uy0 = 0.014 * u_in * env * ti.sin(2.0 * 3.14159265 * y_frac) * ti.cos(
+                    2.0 * 3.14159265 * z_frac
+                )
+                uz0 = 0.010 * u_in * env * ti.cos(2.0 * 3.14159265 * y_frac) * ti.sin(
+                    2.0 * 3.14159265 * z_frac
+                )
             rho_buf[i, j, k] = 1.0
             ux_buf[i, j, k] = u_in
-            uy_buf[i, j, k] = 0.0
-            uz_buf[i, j, k] = 0.0
+            uy_buf[i, j, k] = uy0
+            uz_buf[i, j, k] = uz0
             nu_t_buf[i, j, k] = 0.0
             for q in ti.static(range(19)):
                 eq = _feq_3d(
@@ -133,8 +149,8 @@ def _init_lbm_3d_kernel(
                     ti.cast(_CZ[q], ti.f32),
                     1.0,
                     u_in,
-                    0.0,
-                    0.0,
+                    uy0,
+                    uz0,
                 )
                 f0[q, i, j, k] = eq
                 f1[q, i, j, k] = eq
@@ -279,10 +295,22 @@ def _lbm_d3q19_step_kernel(
                     )
                     loc[q] = feq_q + (loc[oq] - feq_oq)
         elif i == nx - 1:
-            uy_out = ti.min(0.18, ti.max(-0.18, uy_buf[nx - 2, j, k]))
-            uz_out = ti.min(0.18, ti.max(-0.18, uz_buf[nx - 2, j, k]))
+            # Compute race-free neighbor velocity from read-only f_src[:, nx - 2, j, k]
+            nb_r = 0.0
+            nb_mx = 0.0
+            nb_my = 0.0
+            nb_mz = 0.0
+            for q in ti.static(range(19)):
+                fq_nb = f_src[q, nx - 2, j, k]
+                nb_r += fq_nb
+                nb_mx += ti.cast(_CX[q], ti.f32) * fq_nb
+                nb_my += ti.cast(_CY[q], ti.f32) * fq_nb
+                nb_mz += ti.cast(_CZ[q], ti.f32) * fq_nb
+            nb_inv = 1.0 / ti.max(0.5, nb_r)
+            uy_out = ti.min(0.18, ti.max(-0.18, nb_my * nb_inv))
+            uz_out = ti.min(0.18, ti.max(-0.18, nb_mz * nb_inv))
             if j == 0 or j == ny - 1 or k == 0 or k == nz - 1:
-                ux_edge = ti.min(0.24, ti.max(-0.08, ux_buf[nx - 2, j, k]))
+                ux_edge = ti.min(0.24, ti.max(-0.08, nb_mx * nb_inv))
                 for q in ti.static(range(19)):
                     loc[q] = _feq_3d(
                         _W[q],
@@ -600,6 +628,15 @@ class Lbm3DSolver(BaseSolver):
         self._stats_nd = ti.ndarray(dtype=ti.f32, shape=(nx, 4))
         self._force_slab_nd = ti.ndarray(dtype=ti.f32, shape=(nx, 3))
         self._particles_nd = ti.ndarray(dtype=ti.f32, shape=(self._n_particles, 4))
+        self._vol_nd: Any = None
+        self._p_ref_nd = ti.ndarray(dtype=ti.f32, shape=(1,))
+        self._stream_cache_key: tuple[int, int] = (0, 0)
+        self._stream_lines_nd: Any = None
+        self._stream_len_nd: Any = None
+        self._surf_n_verts: int = 0
+        self._surf_verts_nd: Any = None
+        self._surf_norms_nd: Any = None
+        self._surf_q_nd: Any = None
 
         self._f_idx = 0
 
@@ -879,6 +916,7 @@ class Lbm3DSolver(BaseSolver):
             slice_idx,
             spec.field_id,
             1,
+            1.0,
             min_val,
             inv_span,
         )
@@ -907,22 +945,89 @@ class Lbm3DSolver(BaseSolver):
     def get_volume_f32(self, field_name: str = "speed") -> np.ndarray:
         """Extract full 3D float32 volume (nx, ny, nz) on demand for VTK / isosurfaces."""
         spec, _, _ = self._field_spec_and_bounds(field_name)
-        vol_nd = ti.ndarray(dtype=ti.f32, shape=(self.width, self.height, self.depth))
+        if self._vol_nd is None:
+            self._vol_nd = ti.ndarray(dtype=ti.f32, shape=(self.width, self.height, self.depth))
         extract_volume_3d_kernel(
             self._ux_nd,
             self._uy_nd,
             self._uz_nd,
             self._rho_nd,
             self._obs_nd,
-            vol_nd,
+            self._vol_nd,
             self.width,
             self.height,
             self.depth,
             spec.field_id,
             1,
+            1.0,
         )
         ti.sync()
-        return vol_nd.to_numpy().astype(np.float32, copy=False)
+        return self._vol_nd.to_numpy().astype(np.float32, copy=False)
+
+    def set_display_mesh(self, positions_centered: np.ndarray, normals: np.ndarray) -> None:
+        """Upload smooth CAD display mesh vertices/normals to GPU for live surface Cp sampling."""
+        pos = np.asarray(positions_centered, dtype=np.float32)
+        nrm = np.asarray(normals, dtype=np.float32)
+        n = int(pos.shape[0]) if pos.ndim == 2 and pos.shape[1] == 3 else 0
+        if n == 0 or nrm.shape != (n, 3):
+            self._surf_n_verts = 0
+            return
+        # Convert centered Three.js coords back to [0..nx, 0..ny, 0..nz] tunnel coords
+        shift = np.array([0.5 * self.width, 0.5 * self.height, 0.5 * self.depth], dtype=np.float32)
+        phys_verts = np.ascontiguousarray(pos + shift, dtype=np.float32)
+        unit_norms = np.ascontiguousarray(nrm, dtype=np.float32)
+        if self._surf_verts_nd is None or self._surf_n_verts != n:
+            self._surf_verts_nd = ti.ndarray(dtype=ti.f32, shape=(n, 3))
+            self._surf_norms_nd = ti.ndarray(dtype=ti.f32, shape=(n, 3))
+            self._surf_q_nd = ti.ndarray(dtype=ti.i32, shape=(n,))
+        self._surf_verts_nd.from_numpy(phys_verts)
+        self._surf_norms_nd.from_numpy(unit_norms)
+        self._surf_n_verts = n
+
+    def get_surface_scalar_u8(self, mode: str = "cp") -> tuple[np.ndarray, float, float] | None:
+        """Sample live surface Cp or near-wall speed on every CAD mesh vertex on GPU."""
+        if self._surf_n_verts <= 0 or self._surf_verts_nd is None:
+            return None
+        mode_id = 1 if mode == "speed" else 0
+        if mode_id == 0:
+            min_v, max_v = -1.6, 1.2
+        else:
+            min_v, max_v = 0.0, 1.65
+        inv_span = 1.0 / (max_v - min_v)
+        sample_i = min(self.width - 2, max(2, 6))
+        compute_upstream_p_ref_kernel(
+            self._rho_nd,
+            self._obs_nd,
+            self.height,
+            self.depth,
+            sample_i,
+            1,
+            1.0,
+            self._p_ref_nd,
+        )
+        sample_surface_scalar_3d_kernel(
+            self._surf_verts_nd,
+            self._surf_norms_nd,
+            self._ux_nd,
+            self._uy_nd,
+            self._uz_nd,
+            self._rho_nd,
+            self._obs_nd,
+            self.width,
+            self.height,
+            self.depth,
+            self._surf_n_verts,
+            1,
+            1.0,
+            self._p_ref_nd,
+            self._u_inlet,
+            mode_id,
+            min_v,
+            inv_span,
+            self._surf_q_nd,
+        )
+        ti.sync()
+        return self._surf_q_nd.to_numpy().astype(np.uint8), min_v, max_v
 
     def get_particles(self) -> np.ndarray:
         """Return GPU-advected 3D tracer particles array of shape (N, 4) -> (x, y, z, speed)."""
@@ -933,27 +1038,26 @@ class Lbm3DSolver(BaseSolver):
         *,
         n_rows: int = 6,
         n_cols: int = 6,
-        max_steps: int = 72,
-        step_len: float = 1.5,
+        max_steps: int = 96,
+        step_len: float = 1.25,
     ) -> list[np.ndarray]:
-        """Integrate 3D streamlines from an upstream YZ rake on GPU.
-
-        Returns a list of ``(M, 4)`` float32 arrays storing ``(x, y, z, speed)``.
-        """
+        """Integrate 3D streamlines from an upstream YZ rake on GPU (reuses cached buffers)."""
         nr = max(2, min(12, int(n_rows)))
         nc = max(2, min(12, int(n_cols)))
-        ms = max(8, min(160, int(max_steps)))
+        ms = max(8, min(200, int(max_steps)))
         n_lines = nr * nc
-        lines_nd = ti.ndarray(dtype=ti.f32, shape=(n_lines, ms, 4))
-        lengths_nd = ti.ndarray(dtype=ti.i32, shape=(n_lines,))
+        if self._stream_cache_key != (n_lines, ms) or self._stream_lines_nd is None:
+            self._stream_lines_nd = ti.ndarray(dtype=ti.f32, shape=(n_lines, ms, 4))
+            self._stream_len_nd = ti.ndarray(dtype=ti.i32, shape=(n_lines,))
+            self._stream_cache_key = (n_lines, ms)
 
         compute_streamlines_3d_kernel(
             self._ux_nd,
             self._uy_nd,
             self._uz_nd,
             self._obs_nd,
-            lines_nd,
-            lengths_nd,
+            self._stream_lines_nd,
+            self._stream_len_nd,
             self.width,
             self.height,
             self.depth,
@@ -963,8 +1067,8 @@ class Lbm3DSolver(BaseSolver):
             float(step_len),
         )
         ti.sync()
-        lines_np = lines_nd.to_numpy()
-        lengths_np = lengths_nd.to_numpy()
+        lines_np = self._stream_lines_nd.to_numpy()
+        lengths_np = self._stream_len_nd.to_numpy()
         return [
             lines_np[idx, : int(lengths_np[idx])].astype(np.float32, copy=False)
             for idx in range(n_lines)

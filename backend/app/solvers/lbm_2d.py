@@ -261,14 +261,24 @@ def _lbm_d2q9_step_kernel(
                 loc[5] = loc[7] - 0.5 * (loc[2] - loc[4]) + (1.0 / 6.0) * rux
                 loc[8] = loc[6] + 0.5 * (loc[2] - loc[4]) + (1.0 / 6.0) * rux
         elif i == nx - 1:
+            # Compute race-free neighbor velocity directly from read-only f_src[nx - 2, j]
+            nb_r = 0.0
+            nb_mx = 0.0
+            nb_my = 0.0
+            for q in ti.static(range(9)):
+                fq_nb = f_src[q, nx - 2, j]
+                nb_r += fq_nb
+                nb_mx += ti.cast(_CX[q], ti.f32) * fq_nb
+                nb_my += ti.cast(_CY[q], ti.f32) * fq_nb
+            nb_inv = 1.0 / ti.max(0.5, nb_r)
             if j == 0 or j == ny - 1:
-                u_edge = ti.min(0.24, ti.max(-0.05, ux_buf[nx - 2, j]))
+                u_edge = ti.min(0.24, ti.max(-0.05, nb_mx * nb_inv))
                 for q in ti.static(range(9)):
                     loc[q] = _feq_scalar(
                         _W[q], ti.cast(_CX[q], ti.f32), ti.cast(_CY[q], ti.f32), 1.0, u_edge, 0.0
                     )
             else:
-                uy_out = ti.min(0.20, ti.max(-0.20, uy_buf[nx - 2, j]))
+                uy_out = ti.min(0.20, ti.max(-0.20, nb_my * nb_inv))
                 ux_out = -1.0 + (loc[0] + loc[2] + loc[4] + 2.0 * (loc[1] + loc[5] + loc[8]))
                 ux_out = ti.min(0.26, ti.max(-0.10, ux_out))
                 loc[3] = loc[1] - (2.0 / 3.0) * ux_out
@@ -786,6 +796,8 @@ class Lbm2DSolver(BaseSolver):
             "naca_code": self._preset_cfg.naca_code,
             "aoa_deg": round(self._preset_cfg.aoa_deg, 1),
             "size_ratio": round(self._preset_cfg.size_ratio, 3),
+            "center_x_ratio": round(self._preset_cfg.center_x_ratio, 3),
+            "center_y_ratio": round(self._preset_cfg.center_y_ratio, 3),
         }
         if self._use_les:
             out["smagorinsky_cs"] = round(self._smagorinsky_cs, 3)
