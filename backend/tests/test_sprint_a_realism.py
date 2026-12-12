@@ -212,3 +212,64 @@ def test_ws_surface_cp_streaming_and_binary_streamlines_endpoint() -> None:
             assert len(buf) == expected_len
             pts = np.frombuffer(buf, dtype="<f4", count=total_pts * 4, offset=16 + n_lines * 4)
             assert np.all(np.isfinite(pts))
+
+
+def test_panel_to_viscous_solver_switch_keeps_center_aligned_and_params_synced() -> None:
+    """Verify switching Panel2D -> StableFluids2D/Lbm2D never leaks x=0.44 or misaligns obstacle."""
+    app = create_app(default_solver_name="lbm_2d")
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/sim") as ws:
+            ws.receive_json()  # initial hello
+            ws.send_json({"type": "set_params", "params": {"paused": True}})
+
+            # Switch to Panel2D (places body at x=0.44) and verify center_x_ratio is reported
+            ws.send_json({"type": "set_solver", "solver": "panel_2d"})
+            panel_hello = None
+            for _ in range(25):
+                msg = ws.receive()
+                if "text" in msg and msg["text"] and '"panel_2d"' in msg["text"] and '"hello"' in msg["text"]:
+                    import json as _json
+                    panel_hello = _json.loads(msg["text"])
+                    break
+            assert panel_hello is not None
+            assert abs(panel_hello["state"]["params"]["center_x_ratio"] - 0.44) < 0.02
+
+            # Switch from Panel2D -> StableFluids2D: must restore viscous x=0.28 and report it!
+            ws.send_json({"type": "set_solver", "solver": "stable_2d"})
+            sf_hello = None
+            sf_obs = None
+            for _ in range(30):
+                msg = ws.receive()
+                if "text" in msg and msg["text"] and '"stable_2d"' in msg["text"] and '"hello"' in msg["text"]:
+                    import json as _json
+                    sf_hello = _json.loads(msg["text"])
+                elif sf_hello is not None and "bytes" in msg and msg["bytes"] is not None:
+                    fr = decode_frame(msg["bytes"])
+                    if fr.frame_type == 3:  # FRAME_TYPE_OBSTACLE_U8 sent right after hello
+                        sf_obs = fr.payload
+                if sf_hello is not None and sf_obs is not None:
+                    break
+            assert sf_hello is not None and sf_obs is not None
+            cx_ratio = sf_hello["state"]["params"]["center_x_ratio"]
+            assert abs(cx_ratio - 0.28) < 0.01
+            # Verify actual mask horizontal center matches reported center_x_ratio!
+            cols = np.where(sf_obs.any(axis=0))[0]
+            mask_cx = 0.5 * (float(cols.min()) + float(cols.max()) + 1.0)
+            assert abs(mask_cx - cx_ratio * sf_obs.shape[1]) < 2.0
+
+
+def test_stable_2d_512x256_low_viscosity_no_backflow_or_runaway() -> None:
+    """Verify StableFluids2D at 512x256 + nu=0.002 + eps=0.35 has zero backflow and bounded flow."""
+    init_taichi()
+    solver = StableFluids2DSolver(width=512, height=256)
+    solver.set_params({"u_inlet": 1.4, "viscosity": 0.002, "vorticity_eps": 0.35})
+    for _ in range(120):
+        solver.step(substeps=3)
+
+    m = solver.get_metrics()
+    ux = solver._ux_bufs[solver._vel_idx].to_numpy()
+    assert float(ux[-1, :].min()) >= -1e-6, f"Right outlet backflow detected: {ux[-1, :].min()}"
+    assert 1.5 < m["max_speed"] < 3.6, f"Runaway velocity in StableFluids2D: {m['max_speed']}"
+    assert m["max_div"] < 0.25, f"Excessive divergence at 512x256: {m['max_div']}"
+    assert 0.5 < m["cd"] < 2.5, f"Unphysical Cd at 512x256: {m['cd']}"
+

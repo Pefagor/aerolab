@@ -607,6 +607,8 @@ class Panel2DSolver(BaseSolver):
             "naca_code": self._preset_cfg.naca_code,
             "aoa_deg": round(self._preset_cfg.aoa_deg, 1),
             "size_ratio": round(self._preset_cfg.size_ratio, 3),
+            "center_x_ratio": round(self._preset_cfg.center_x_ratio, 4),
+            "center_y_ratio": round(self._preset_cfg.center_y_ratio, 4),
         }
 
     def step(self, substeps: int = 1) -> float:

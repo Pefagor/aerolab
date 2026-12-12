@@ -212,7 +212,7 @@ def _sf3d_vorticity_confinement_kernel(
         if (
             obs[i, j, k] != 0
             or i <= 2
-            or i >= nx - 2
+            or i >= nx - 6
             or j <= 1
             or j >= ny - 2
             or k <= 1
@@ -241,14 +241,16 @@ def _sf3d_vorticity_confinement_kernel(
         oy = wy[i, j, k]
         oz = wz[i, j, k]
 
-        # N x omega
-        fx = (ny_v * oz - nz_v * oy) * eps * dt
-        fy = (nz_v * ox - nx_v * oz) * eps * dt
-        fz = (nx_v * oy - ny_v * ox) * eps * dt
+        # Calibrated bounded N x omega (prevents runaway energy amplification at low viscosity)
+        gain = 0.40 * eps * dt
+        lim = 0.10 * dt
+        fx = (ny_v * oz - nz_v * oy) * gain
+        fy = (nz_v * ox - nx_v * oz) * gain
+        fz = (nx_v * oy - ny_v * ox) * gain
 
-        ux[i, j, k] += ti.min(0.35, ti.max(-0.35, fx))
-        uy[i, j, k] += ti.min(0.35, ti.max(-0.35, fy))
-        uz[i, j, k] += ti.min(0.35, ti.max(-0.35, fz))
+        ux[i, j, k] += ti.min(lim, ti.max(-lim, fx))
+        uy[i, j, k] += ti.min(lim, ti.max(-lim, fy))
+        uz[i, j, k] += ti.min(lim, ti.max(-lim, fz))
 
 
 @ti.kernel
@@ -380,9 +382,6 @@ def _sf3d_project_kernel(
             uz[i, j, k] = 0.0
             continue
         if i == nx - 1:
-            ux[i, j, k] = ti.max(0.0, ux[nx - 2, j, k])
-            uy[i, j, k] = uy[nx - 2, j, k]
-            uz[i, j, k] = uz[nx - 2, j, k]
             continue
 
         ps = p[i, j, k]
@@ -401,6 +400,28 @@ def _sf3d_project_kernel(
             uy[i, j, k] = 0.0
         if k == 0 or k == nz - 1:
             uz[i, j, k] = 0.0
+
+
+@ti.kernel
+def _sf3d_outlet_bc_kernel(
+    ux: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    uy: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    uz: ti.types.ndarray(dtype=ti.f32, ndim=3),
+    obs: ti.types.ndarray(dtype=ti.i32, ndim=3),
+    nx: ti.i32,
+    ny: ti.i32,
+    nz: ti.i32,
+):
+    """Race-free non-negative outflow BC on right outlet plane i = nx - 1."""
+    for j, k in ti.ndrange(ny, nz):
+        if obs[nx - 1, j, k] == 0:
+            ux[nx - 1, j, k] = ti.max(0.0, ux[nx - 2, j, k])
+            uy[nx - 1, j, k] = uy[nx - 2, j, k]
+            uz[nx - 1, j, k] = uz[nx - 2, j, k]
+        else:
+            ux[nx - 1, j, k] = 0.0
+            uy[nx - 1, j, k] = 0.0
+            uz[nx - 1, j, k] = 0.0
 
 
 @ti.kernel
@@ -899,6 +920,15 @@ class StableFluids3DSolver(BaseSolver):
                 self.height,
                 self.depth,
                 self._u_inlet,
+            )
+            _sf3d_outlet_bc_kernel(
+                self._ux_bufs[self._vel_idx],
+                self._uy_bufs[self._vel_idx],
+                self._uz_bufs[self._vel_idx],
+                self._obs_nd,
+                self.width,
+                self.height,
+                self.depth,
             )
             self.step_count += 1
 

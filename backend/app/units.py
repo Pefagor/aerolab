@@ -148,7 +148,7 @@ def compute_unit_mapping(
         nu_lat = max(nu_min, min(nu_max, nu_lat_raw))
         re_eff = (u_lat * L_lat) / nu_lat
         vel_scale = cfg.u_si / u_lat
-        dt_lat = 0.45 if is_3d else 1.0
+        dt_lat = 0.45 if is_3d else 0.55
         dt_s = (dx_m / max(vel_scale, 1e-12)) * dt_lat
         status = "warning" if is_clamped else "ok"
         msg = (

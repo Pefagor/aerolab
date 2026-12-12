@@ -289,6 +289,19 @@ class SimulationSession:
         self.history.clear()
         if self.mode == "engineering":
             self.apply_engineering_to_solver(reset_flow=False)
+        else:
+            # Restore balanced sandbox defaults so solvers do not stay trapped at extreme SI nu/u_lat
+            sandbox_defaults: dict[str, dict[str, float]] = {
+                "lbm_2d": {"u_inlet": 0.085, "viscosity": 0.02},
+                "lbm_les_2d": {"u_inlet": 0.09, "viscosity": 0.003},
+                "stable_2d": {"u_inlet": 1.4, "viscosity": 0.02},
+                "lbm_3d": {"u_inlet": 0.08, "viscosity": 0.003},
+                "stable_3d": {"u_inlet": 1.2, "viscosity": 0.015},
+            }
+            defaults = sandbox_defaults.get(self.solver.name)
+            if defaults:
+                self.solver.set_params(defaults)
+                self._recompute_units()
         self.needs_single_frame = True
         self.needs_telemetry_push = True
 
@@ -335,7 +348,18 @@ class SimulationSession:
             self.last_grid_2d = (old_solver.width, old_solver.height)
             old_mask_2d = old_solver.get_obstacle_mask().copy()
             if hasattr(old_solver, "get_preset_config"):
-                self.last_preset_2d = old_solver.get_preset_config()
+                prev_cfg = old_solver.get_preset_config()
+                # Never leak Panel2D's centered x=0.44 position into viscous wind-tunnel solvers
+                if old_solver.name == "panel_2d":
+                    prev_cfg = PresetConfig(
+                        preset=prev_cfg.preset,
+                        naca_code=prev_cfg.naca_code,
+                        aoa_deg=prev_cfg.aoa_deg,
+                        size_ratio=prev_cfg.size_ratio,
+                        center_x_ratio=0.28,
+                        center_y_ratio=0.50,
+                    )
+                self.last_preset_2d = prev_cfg
         else:
             old_d = int(getattr(old_solver, "depth", old_solver.height))
             self.last_grid_3d = (old_solver.width, old_solver.height, old_d)
@@ -422,6 +446,7 @@ class SimulationSession:
             "mesh_version": self.mesh_version,
             "surface_mode": self.surface_mode,
             "stream_particles": self.stream_particles_3d,
+            "has_custom_brush": self.has_custom_brush,
         }
 
     def build_hello(self) -> dict[str, Any]:
@@ -1106,6 +1131,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                         session.set_engineering(cfg_raw, apply_benchmark=apply_bench)
                         app.state.default_solver = session.solver
                         await websocket.send_json(session.build_hello())
+                        await send_obstacle_if_needed()
 
                     elif msg_type == "clear_history":
                         session.clear_history()
@@ -1116,6 +1142,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                         session.switch_solver(target)
                         app.state.default_solver = session.solver
                         await websocket.send_json(session.build_hello())
+                        await send_obstacle_if_needed()
 
                     elif msg_type == "set_params":
                         params = msg.get("params") or {}
@@ -1206,6 +1233,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                     "history_cleared": True,
                                 }
                             )
+                            await send_obstacle_if_needed()
 
                     elif msg_type == "set_preset_3d":
                         if isinstance(session.solver, (Lbm3DSolver, StableFluids3DSolver)):
@@ -1250,6 +1278,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                     "history_cleared": True,
                                 }
                             )
+                            await send_obstacle_if_needed()
 
                     elif msg_type == "clear_obstacles":
                         if isinstance(session.solver, (Lbm2DSolver, StableFluids2DSolver)):
@@ -1266,6 +1295,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                                     "history_cleared": True,
                                 }
                             )
+                            await send_obstacle_if_needed()
 
                     elif msg_type == "resize":
                         width = int(msg.get("width", session.solver.width))
@@ -1299,6 +1329,7 @@ def create_app(default_solver_name: str = "lbm_2d") -> FastAPI:
                         session.needs_single_frame = True
                         session.needs_telemetry_push = True
                         await websocket.send_json(session.build_hello())
+                        await send_obstacle_if_needed()
 
                     elif msg_type == "reset":
                         session.solver.reset()

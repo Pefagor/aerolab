@@ -323,6 +323,16 @@ export function CanvasViewport({
   const imageDataRef = useRef<ImageData | null>(null);
   const obsOffscreenRef = useRef<HTMLCanvasElement | null>(null);
   const obsImageDataRef = useRef<ImageData | null>(null);
+  const obsCentroidCacheRef = useRef<{
+    payload: Uint8Array | null;
+    width: number;
+    height: number;
+    hasSolid: boolean;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  }>({ payload: null, width: 0, height: 0, hasSolid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 });
   const cachedSizeRef = useRef<{ width: number; height: number }>({
     width: 768,
     height: 384,
@@ -446,11 +456,64 @@ export function CanvasViewport({
 
     const cfg = renderConfigRef.current;
     const cmap = COLORMAPS[cfg.colormapId];
-    const useVectorOverlay =
+    let useVectorOverlay =
       cfg.dimension === 2 &&
       cfg.showObstacle &&
       !cfg.hasCustomBrush &&
       cfg.preset !== "empty";
+
+    // Defensive alignment guard: verify the analytical vector contour sits inside the actual
+    // backend obstacle mask bounding box so solver/mode transitions can NEVER show a ghost offset.
+    if (useVectorOverlay && obstacleMask) {
+      const cache = obsCentroidCacheRef.current;
+      if (cache.payload !== obstacleMask || cache.width !== width || cache.height !== height) {
+        let minCol = width;
+        let maxCol = -1;
+        let minRow = height;
+        let maxRow = -1;
+        for (let r = 0; r < height; r++) {
+          const rowOff = r * width;
+          for (let c = 0; c < width; c++) {
+            if (obstacleMask[rowOff + c] !== 0) {
+              if (c < minCol) minCol = c;
+              if (c > maxCol) maxCol = c;
+              if (r < minRow) minRow = r;
+              if (r > maxRow) maxRow = r;
+            }
+          }
+        }
+        cache.payload = obstacleMask;
+        cache.width = width;
+        cache.height = height;
+        cache.hasSolid = maxCol >= minCol;
+        cache.minX = minCol;
+        cache.maxX = maxCol + 1;
+        cache.minY = height - (maxRow + 1);
+        cache.maxY = height - minRow;
+      }
+      if (!cache.hasSolid) {
+        useVectorOverlay = false;
+      } else {
+        const expCx = Math.max(0.12, Math.min(0.75, cfg.centerXRatio)) * width;
+        const expCy = Math.max(0.15, Math.min(0.85, cfg.centerYRatio)) * height;
+        // For NACA airfoils the pivot (0.25c) lies inside [minX, maxX]; for symmetric bodies it's the midpoint.
+        const pad = Math.max(4.0, width * 0.02);
+        const insideBox =
+          expCx >= cache.minX - pad &&
+          expCx <= cache.maxX + pad &&
+          expCy >= cache.minY - pad &&
+          expCy <= cache.maxY + pad;
+        if (!insideBox) {
+          useVectorOverlay = false;
+        } else if (cfg.preset !== "naca") {
+          const maskCx = 0.5 * (cache.minX + cache.maxX);
+          const maskCy = 0.5 * (cache.minY + cache.maxY);
+          if (Math.abs(expCx - maskCx) > 4.0 || Math.abs(expCy - maskCy) > 4.0) {
+            useVectorOverlay = false;
+          }
+        }
+      }
+    }
 
     // Always render fluid field cleanly (dilating nearest fluid RGB into solid cells)
     // so bilinear upscaling NEVER bleeds gray solid pixels into the fluid boundary layer!

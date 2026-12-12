@@ -155,6 +155,7 @@ export interface SessionState {
   mesh_version?: number;
   surface_mode?: SurfaceMode;
   stream_particles?: boolean;
+  has_custom_brush?: boolean;
 }
 
 export interface HelloMessage {

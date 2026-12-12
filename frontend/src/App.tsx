@@ -194,6 +194,9 @@ export function App() {
         if (hello.state.surface_mode !== undefined) {
           setSurfaceMode(hello.state.surface_mode);
         }
+        if (hello.state.has_custom_brush !== undefined) {
+          setHasCustomBrush(hello.state.has_custom_brush);
+        }
         if (hello.history) {
           setHistory(hello.history);
         }
@@ -220,6 +223,7 @@ export function App() {
         if (state.mesh_version !== undefined) setMeshVersion(state.mesh_version);
         if (state.custom_mesh_name !== undefined) setCustomMeshName(state.custom_mesh_name);
         if (state.surface_mode !== undefined) setSurfaceMode(state.surface_mode);
+        if (state.has_custom_brush !== undefined) setHasCustomBrush(state.has_custom_brush);
         if (historyCleared) setHistory([]);
       },
       onHistoryCleared: () => {

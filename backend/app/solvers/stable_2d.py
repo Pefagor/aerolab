@@ -86,8 +86,9 @@ def _sf_advect_vel_kernel(
     nx: ti.i32,
     ny: ti.i32,
     u_in: ti.f32,
+    dt: ti.f32,
 ):
-    """RK2 midpoint semi-Lagrangian velocity advection."""
+    """RK2 midpoint semi-Lagrangian velocity advection with non-negative outflow and speed guard."""
     for i, j in ux_dst:
         if obs[i, j] != 0:
             ux_dst[i, j] = 0.0
@@ -98,8 +99,8 @@ def _sf_advect_vel_kernel(
             uy_dst[i, j] = 0.0
             continue
         if i == nx - 1:
-            ux_dst[i, j] = ux_src[nx - 2, j]
-            uy_dst[i, j] = uy_src[nx - 2, j]
+            ux_dst[i, j] = ti.max(0.0, ux_src[nx - 2, j])
+            uy_dst[i, j] = uy_src[nx - 2, j] * 0.92
             continue
 
         x = ti.cast(i, ti.f32)
@@ -108,18 +109,26 @@ def _sf_advect_vel_kernel(
         v0 = uy_src[i, j]
 
         # RK2 midpoint
-        xm = x - 0.5 * u0
-        ym = y - 0.5 * v0
+        xm = x - 0.5 * dt * u0
+        ym = y - 0.5 * dt * v0
         um = _sample_bilinear(ux_src, obs, xm, ym, nx, ny)
         vm = _sample_bilinear(uy_src, obs, xm, ym, nx, ny)
 
-        xb = x - um
-        yb = y - vm
+        xb = x - dt * um
+        yb = y - dt * vm
         unew = _sample_bilinear(ux_src, obs, xb, yb, nx, ny)
         vnew = _sample_bilinear(uy_src, obs, xb, yb, nx, ny)
 
         if j == 0 or j == ny - 1:
             vnew = 0.0
+
+        # Guard against unphysical energy spikes in interactive sandbox
+        max_spd = ti.max(4.5, 3.2 * u_in)
+        s2 = unew * unew + vnew * vnew
+        if s2 > max_spd * max_spd:
+            sc = max_spd / ti.sqrt(s2)
+            unew *= sc
+            vnew *= sc
 
         ux_dst[i, j] = unew
         uy_dst[i, j] = vnew
@@ -135,6 +144,7 @@ def _sf_advect_smoke_kernel(
     nx: ti.i32,
     ny: ti.i32,
     smoke_lines: ti.i32,
+    dt: ti.f32,
 ):
     for i, j in smoke_dst:
         if obs[i, j] != 0:
@@ -158,11 +168,11 @@ def _sf_advect_smoke_kernel(
 
         x = ti.cast(i, ti.f32)
         y = ti.cast(j, ti.f32)
-        xm = x - 0.5 * ux[i, j]
-        ym = y - 0.5 * uy[i, j]
+        xm = x - 0.5 * dt * ux[i, j]
+        ym = y - 0.5 * dt * uy[i, j]
         um = _sample_bilinear(ux, obs, xm, ym, nx, ny)
         vm = _sample_bilinear(uy, obs, xm, ym, nx, ny)
-        smoke_dst[i, j] = _sample_bilinear(smoke_src, obs, x - um, y - vm, nx, ny) * 0.999
+        smoke_dst[i, j] = _sample_bilinear(smoke_src, obs, x - dt * um, y - dt * vm, nx, ny) * 0.9993
 
 
 @ti.kernel
@@ -196,10 +206,14 @@ def _sf_vorticity_confinement_kernel(
     nx: ti.i32,
     ny: ti.i32,
     eps: ti.f32,
+    dt: ti.f32,
+    u_in: ti.f32,
 ):
-    """Fedkiw vorticity confinement to counteract semi-Lagrangian numerical dissipation."""
+    """Calibrated bounded Fedkiw vorticity confinement with wall & outlet sponge exclusion."""
+    gain = 0.28 * eps * dt
+    lim = ti.max(0.04, 0.06 * u_in) * dt
     for i, j in ux:
-        if 1 < i < nx - 2 and 1 < j < ny - 2 and obs[i, j] == 0:
+        if 3 <= i < nx - 12 and 3 <= j < ny - 3 and obs[i, j] == 0:
             if (
                 obs[i + 1, j] == 0
                 and obs[i - 1, j] == 0
@@ -212,9 +226,11 @@ def _sf_vorticity_confinement_kernel(
                 nx_v = gx / mag
                 ny_v = gy / mag
                 w = curl[i, j]
-                # N x (0, 0, w) = (ny * w, -nx * w)
-                ux[i, j] += eps * ny_v * w
-                uy[i, j] += -eps * nx_v * w
+                # N x (0, 0, w) = (ny * w, -nx * w), strictly bounded to prevent runaway energy
+                fx = ti.min(lim, ti.max(-lim, gain * ny_v * w))
+                fy = ti.min(lim, ti.max(-lim, -gain * nx_v * w))
+                ux[i, j] += fx
+                uy[i, j] += fy
 
 
 @ti.kernel
@@ -278,30 +294,34 @@ def _sf_divergence_kernel(
 
 
 @ti.kernel
-def _sf_pressure_jacobi_kernel(
-    p_src: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    p_dst: ti.types.ndarray(dtype=ti.f32, ndim=2),
+def _sf_pressure_rb_sor_kernel(
+    p: ti.types.ndarray(dtype=ti.f32, ndim=2),
     div: ti.types.ndarray(dtype=ti.f32, ndim=2),
     obs: ti.types.ndarray(dtype=ti.i32, ndim=2),
     nx: ti.i32,
     ny: ti.i32,
+    parity: ti.i32,
+    omega: ti.f32,
 ):
-    """Solve Poisson equation Laplacian(p) = div(u) with Neumann walls and p=0 right outlet."""
-    for i, j in p_dst:
+    """Race-free Red-Black Gauss-Seidel SOR sweep for Laplacian(p) = div(u)."""
+    for i, j in p:
+        if ((i + j) & 1) != parity:
+            continue
         if obs[i, j] != 0 or i == nx - 1:
-            p_dst[i, j] = 0.0
+            p[i, j] = 0.0
             continue
         if i == 0:
-            p_dst[i, j] = p_src[1, j]
+            p[i, j] = p[1, j]
             continue
 
-        p_self = p_src[i, j]
-        pr = p_src[i + 1, j] if obs[i + 1, j] == 0 else p_self
-        pl = p_src[i - 1, j] if obs[i - 1, j] == 0 else p_self
-        pu = p_src[i, j + 1] if (j + 1 < ny and obs[i, j + 1] == 0) else p_self
-        pd = p_src[i, j - 1] if (j - 1 >= 0 and obs[i, j - 1] == 0) else p_self
+        p_self = p[i, j]
+        pr = p[i + 1, j] if obs[i + 1, j] == 0 else p_self
+        pl = p[i - 1, j] if obs[i - 1, j] == 0 else p_self
+        pu = p[i, j + 1] if (j + 1 < ny and obs[i, j + 1] == 0) else p_self
+        pd = p[i, j - 1] if (j - 1 >= 0 and obs[i, j - 1] == 0) else p_self
 
-        p_dst[i, j] = 0.25 * (pr + pl + pu + pd - div[i, j])
+        gs = 0.25 * (pr + pl + pu + pd - div[i, j])
+        p[i, j] = p_self + omega * (gs - p_self)
 
 
 @ti.kernel
@@ -314,7 +334,7 @@ def _sf_project_kernel(
     ny: ti.i32,
     u_in: ti.f32,
 ):
-    """Subtract pressure gradient to enforce divergence-free velocity field."""
+    """Subtract pressure gradient to enforce divergence-free interior velocity field."""
     for i, j in ux:
         if obs[i, j] != 0:
             ux[i, j] = 0.0
@@ -325,8 +345,6 @@ def _sf_project_kernel(
             uy[i, j] = 0.0
             continue
         if i == nx - 1:
-            ux[i, j] = ux[nx - 2, j]
-            uy[i, j] = uy[nx - 2, j]
             continue
 
         p_self = p[i, j]
@@ -343,6 +361,41 @@ def _sf_project_kernel(
 
 
 @ti.kernel
+def _sf_outlet_bc_kernel(
+    ux: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    obs: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    nx: ti.i32,
+    ny: ti.i32,
+):
+    """Race-free non-negative outflow BC at i = nx - 1 (prevents right-wall backflow)."""
+    for j in range(ny):
+        if obs[nx - 1, j] == 0:
+            ux[nx - 1, j] = ti.max(0.0, ux[nx - 2, j])
+            uy[nx - 1, j] = uy[nx - 2, j]
+        else:
+            ux[nx - 1, j] = 0.0
+            uy[nx - 1, j] = 0.0
+
+
+@ti.kernel
+def _sf_reconcile_obstacle_kernel(
+    ux: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    uy: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    p: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    smoke: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    obs: ti.types.ndarray(dtype=ti.i32, ndim=2),
+):
+    """Clear stale pressure and zero interior fields when obstacle geometry changes."""
+    for i, j in p:
+        p[i, j] = 0.0
+        if obs[i, j] != 0:
+            ux[i, j] = 0.0
+            uy[i, j] = 0.0
+            smoke[i, j] = 0.0
+
+
+@ti.kernel
 def _sf_extract_field_kernel(
     ux: ti.types.ndarray(dtype=ti.f32, ndim=2),
     uy: ti.types.ndarray(dtype=ti.f32, ndim=2),
@@ -354,6 +407,7 @@ def _sf_extract_field_kernel(
     nx: ti.i32,
     ny: ti.i32,
     field_id: ti.i32,
+    pressure_scale: ti.f32,
     min_val: ti.f32,
     inv_span: ti.f32,
 ):
@@ -376,7 +430,7 @@ def _sf_extract_field_kernel(
                             (uy[i + 1, j] - uy[i - 1, j]) - (ux[i, j + 1] - ux[i, j - 1])
                         )
             elif field_id == 2:
-                val = p[i, j]
+                val = p[i, j] * pressure_scale
             else:
                 val = smoke[i, j]
 
@@ -453,7 +507,7 @@ class StableFluids2DSolver(BaseSolver):
     dimension = 2
     supports_brush = True
     supports_presets = True
-    default_substeps = 2
+    default_substeps = 3
 
     supported_fields = (
         FieldSpec(
@@ -496,16 +550,17 @@ class StableFluids2DSolver(BaseSolver):
 
         self._u_inlet: float = 1.4
         self._viscosity: float = 0.02
-        self._vorticity_eps: float = 0.35
+        self._vorticity_eps: float = 0.30
         self._pressure_iters: int = 36
         self._smoke_lines: int = 9
+        self._dt: float = 0.55
 
         self._preset_cfg = PresetConfig(
             preset="cylinder",
             naca_code="2412",
             aoa_deg=0.0,
             size_ratio=0.22,
-            center_x_ratio=0.26,
+            center_x_ratio=0.28,
             center_y_ratio=0.50,
         )
         self._char_length: float = 0.22 * height
@@ -570,7 +625,7 @@ class StableFluids2DSolver(BaseSolver):
         self._p_idx = 0
         self._smoke_idx = 0
 
-    def _upload_obstacle_mask(self, mask: np.ndarray) -> None:
+    def _upload_obstacle_mask(self, mask: np.ndarray, *, clear_stale: bool = True) -> None:
         clean = (np.asarray(mask, dtype=np.uint8) > 0).astype(np.uint8)
         clean[:, :4] = 0
         clean[:, -4:] = 0
@@ -580,6 +635,15 @@ class StableFluids2DSolver(BaseSolver):
         self._solid_cells = int(clean.sum())
         phys = np.ascontiguousarray(np.flipud(clean).T, dtype=np.int32)
         self._obs_nd.from_numpy(phys)
+        if clear_stale and self._p_bufs:
+            _sf_reconcile_obstacle_kernel(
+                self._ux_bufs[self._vel_idx],
+                self._uy_bufs[self._vel_idx],
+                self._p_bufs[self._p_idx],
+                self._smoke_bufs[self._smoke_idx],
+                self._obs_nd,
+            )
+            ti.sync()
 
     def _init_flow_fields(self) -> None:
         self.step_count = 0
@@ -604,7 +668,7 @@ class StableFluids2DSolver(BaseSolver):
         self._preset_cfg = config
         mask, char_len = build_preset_mask(self.width, self.height, config)
         self._char_length = char_len
-        self._upload_obstacle_mask(mask)
+        self._upload_obstacle_mask(mask, clear_stale=not reset_flow)
         if reset_flow:
             self._init_flow_fields()
 
@@ -686,14 +750,17 @@ class StableFluids2DSolver(BaseSolver):
             "naca_code": self._preset_cfg.naca_code,
             "aoa_deg": round(self._preset_cfg.aoa_deg, 1),
             "size_ratio": round(self._preset_cfg.size_ratio, 3),
+            "center_x_ratio": round(self._preset_cfg.center_x_ratio, 4),
+            "center_y_ratio": round(self._preset_cfg.center_y_ratio, 4),
         }
 
-    def step(self, substeps: int = 2) -> float:
+    def step(self, substeps: int = 3) -> float:
         substeps = max(1, min(12, int(substeps)))
         t0 = time.perf_counter()
         self._ux_prev_nd.copy_from(self._ux_bufs[self._vel_idx])
         self._uy_prev_nd.copy_from(self._uy_bufs[self._vel_idx])
         self._last_substeps = substeps
+        dt = self._dt
 
         for _ in range(substeps):
             # 1. RK2 Semi-Lagrangian velocity advection
@@ -708,10 +775,11 @@ class StableFluids2DSolver(BaseSolver):
                 self.width,
                 self.height,
                 self._u_inlet,
+                dt,
             )
             self._vel_idx = v_dst
 
-            # 2. Vorticity confinement (preserves lively eddies in sandbox)
+            # 2. Bounded vorticity confinement (preserves lively eddies without energy blow-up)
             if self._vorticity_eps > 1e-4:
                 _sf_curl_kernel(
                     self._ux_bufs[self._vel_idx],
@@ -729,11 +797,13 @@ class StableFluids2DSolver(BaseSolver):
                     self.width,
                     self.height,
                     self._vorticity_eps,
+                    dt,
+                    self._u_inlet,
                 )
 
-            # 3. Implicit Jacobi viscous diffusion (4 iterations)
+            # 3. Implicit Jacobi viscous diffusion (4 iterations, scaled by dt)
             if self._viscosity > 1e-5:
-                alpha = self._viscosity
+                alpha = self._viscosity * dt
                 # Diffuse ux
                 self._rhs_nd.copy_from(self._ux_bufs[self._vel_idx])
                 idx_u = self._vel_idx
@@ -766,7 +836,7 @@ class StableFluids2DSolver(BaseSolver):
                     idx_v = nxt
                 self._vel_idx = idx_u
 
-            # 4. Pressure Poisson projection (warm-started Jacobi)
+            # 4. Pressure Poisson projection via fast race-free Red-Black SOR
             _sf_divergence_kernel(
                 self._ux_bufs[self._vel_idx],
                 self._uy_bufs[self._vel_idx],
@@ -775,26 +845,31 @@ class StableFluids2DSolver(BaseSolver):
                 self.width,
                 self.height,
             )
+            p_buf = self._p_bufs[self._p_idx]
+            omega = 1.72
             for _ in range(self._pressure_iters):
-                p_next = 1 - self._p_idx
-                _sf_pressure_jacobi_kernel(
-                    self._p_bufs[self._p_idx],
-                    self._p_bufs[p_next],
-                    self._div_nd,
-                    self._obs_nd,
-                    self.width,
-                    self.height,
+                _sf_pressure_rb_sor_kernel(
+                    p_buf, self._div_nd, self._obs_nd, self.width, self.height, 0, omega
                 )
-                self._p_idx = p_next
+                _sf_pressure_rb_sor_kernel(
+                    p_buf, self._div_nd, self._obs_nd, self.width, self.height, 1, omega
+                )
 
             _sf_project_kernel(
                 self._ux_bufs[self._vel_idx],
                 self._uy_bufs[self._vel_idx],
-                self._p_bufs[self._p_idx],
+                p_buf,
                 self._obs_nd,
                 self.width,
                 self.height,
                 self._u_inlet,
+            )
+            _sf_outlet_bc_kernel(
+                self._ux_bufs[self._vel_idx],
+                self._uy_bufs[self._vel_idx],
+                self._obs_nd,
+                self.width,
+                self.height,
             )
 
             # 5. Advect passive smoke rake ribbons
@@ -808,6 +883,7 @@ class StableFluids2DSolver(BaseSolver):
                 self.width,
                 self.height,
                 self._smoke_lines,
+                dt,
             )
             self._smoke_idx = s_next
             self.step_count += 1
@@ -846,6 +922,7 @@ class StableFluids2DSolver(BaseSolver):
             self.width,
             self.height,
             spec.field_id,
+            1.0 / self._dt,
             min_val,
             inv_span,
         )
@@ -896,8 +973,9 @@ class StableFluids2DSolver(BaseSolver):
         stats_np = self._stats_nd.to_numpy()
         max_u = float(stats_np[:, 0].max()) if stats_np.size else 0.0
         max_div = float(stats_np[:, 1].max()) if stats_np.size else 0.0
-        fx_lat = float(stats_np[:, 2].sum()) if stats_np.size else 0.0
-        fy_lat = float(stats_np[:, 3].sum()) if stats_np.size else 0.0
+        inv_dt = 1.0 / self._dt
+        fx_lat = (float(stats_np[:, 2].sum()) if stats_np.size else 0.0) * inv_dt
+        fy_lat = (float(stats_np[:, 3].sum()) if stats_np.size else 0.0) * inv_dt
         sum_diff2 = max(0.0, float(stats_np[:, 4].sum())) if stats_np.size else 0.0
         sum_u2 = max(0.0, float(stats_np[:, 5].sum())) if stats_np.size else 0.0
         if not math.isfinite(max_u):
@@ -941,7 +1019,7 @@ class StableFluids2DSolver(BaseSolver):
 
         ux = float(self._ux_bufs[self._vel_idx][col, j])
         uy = float(self._uy_bufs[self._vel_idx][col, j])
-        press = float(self._p_bufs[self._p_idx][col, j])
+        press = float(self._p_bufs[self._p_idx][col, j]) / self._dt
         smoke = float(self._smoke_bufs[self._smoke_idx][col, j])
         speed = math.sqrt(ux * ux + uy * uy)
 
